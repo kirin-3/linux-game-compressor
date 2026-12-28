@@ -251,8 +251,29 @@ pub fn read_member_at(file: &File, member: &Member) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Large members are hashed in pieces of this size, so that hashing on every
+/// core does not hold a whole member per core in memory.
+const PIECE: u64 = 4 * 1024 * 1024;
+
+/// The content hash of a member, reading at most [`PIECE`] bytes at a time.
+pub(crate) fn hash_member_at(file: &File, member: &Member) -> io::Result<blake3::Hash> {
+    if member.size <= PIECE {
+        return Ok(blake3::hash(&read_member_at(file, member)?));
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut piece = vec![0; PIECE as usize];
+    let mut done = 0;
+    while done < member.size {
+        let part = &mut piece[..PIECE.min(member.size - done) as usize];
+        file.read_exact_at(part, member.offset + done)?;
+        hasher.update(part);
+        done += part.len() as u64;
+    }
+    Ok(hasher.finalize())
+}
+
 /// Members read and hashed together before they are written in order.
-const BATCH: u64 = 64 * 1024 * 1024;
+pub(crate) const BATCH: u64 = 64 * 1024 * 1024;
 
 /// The path and content hash that each member of a written pack must have.
 type Expected = Vec<(String, blake3::Hash)>;
@@ -393,7 +414,7 @@ fn check_pack(output: &Path, start: u64, length: u64, expected: &Expected) -> io
         .par_iter()
         .zip(expected)
         .try_for_each(|(member, (path, hash))| {
-            if member.path != *path || blake3::hash(&read_member_at(&file, member)?) != *hash {
+            if member.path != *path || hash_member_at(&file, member)? != *hash {
                 return Err(failed());
             }
             Ok(())
@@ -416,7 +437,7 @@ pub fn rebuild_pack(
         std::fs::copy(input, output)?;
         pack.members
             .par_iter()
-            .map(|m| Ok((m.path.clone(), blake3::hash(&read_member_at(&source, m)?))))
+            .map(|m| Ok((m.path.clone(), hash_member_at(&source, m)?)))
             .collect::<io::Result<_>>()?
     } else {
         write_pack(&source, &pack, &mut File::create(output)?, replacements)?.1
@@ -602,6 +623,32 @@ mod tests {
         std::fs::write(&embedded, bytes)?;
         let parsed = read_pack(&embedded, 64, pack.len() as u64)?;
         assert_eq!(read_member(&embedded, &parsed.members[1])?, b"two!");
+        Ok(())
+    }
+    #[test]
+    fn hashes_members_longer_than_a_piece() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("game.pck");
+        let sizes = [0, 5, PIECE - 1, PIECE, PIECE + 1, 2 * PIECE + 77];
+        let contents: Vec<Vec<u8>> = sizes
+            .iter()
+            .map(|&size| (0..size).map(|i| (i / 251) as u8).collect())
+            .collect();
+        let named: Vec<_> = contents.iter().map(|c| ("a", c.as_slice())).collect();
+        std::fs::write(&path, compressor_test_fixtures::godot_pack_members(&named))?;
+        let pack = read_pack(&path, 0, std::fs::metadata(&path)?.len())?;
+        let mut file = File::open(&path)?;
+        for (member, content) in pack.members.iter().zip(&contents) {
+            assert_eq!(hash_member_at(&file, member)?, blake3::hash(content));
+        }
+        // A file that ends early is an error, not a hash of what is left.
+        let last = &pack.members[sizes.len() - 1];
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_len(last.offset + PIECE + 9)?;
+        file = File::open(&path)?;
+        assert!(hash_member_at(&file, last).is_err());
         Ok(())
     }
     #[test]
