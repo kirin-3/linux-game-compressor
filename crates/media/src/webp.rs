@@ -123,9 +123,13 @@ impl WebpTransformer {
     /// the file and they are not too large to keep in memory meanwhile.
     async fn pixels_for_encoder(
         source: &Path,
+        settings: &ImageSettings,
         cancel: &CancellationToken,
         force: &CancellationToken,
     ) -> Option<Pixels> {
+        // Otherwise cwebp decodes a WebP straight to YUV, and going through RGB
+        // would cost some quality.
+        let webp_as_rgb = settings.lossless || settings.sharp_yuv;
         let path = source.to_owned();
         let (webp, pixels) = tokio::task::spawn_blocking(move || {
             let format = crate::detect(&path).ok()?;
@@ -134,7 +138,7 @@ impl WebpTransformer {
             }
             match format {
                 crate::ImageFormat::Png => Some((false, Pixels::read_png_for_encoder(&path))),
-                crate::ImageFormat::Webp => Some((true, None)),
+                crate::ImageFormat::Webp if webp_as_rgb => Some((true, None)),
                 _ => None,
             }
         })
@@ -275,7 +279,7 @@ impl Transformer for WebpTransformer {
                 )));
             };
             // Decode the source once, for both the encoder and the check.
-            let pixels = Self::pixels_for_encoder(source, cancel, force).await;
+            let pixels = Self::pixels_for_encoder(source, image, cancel, force).await;
             if let Some(pixels) = pixels {
                 if Self::encode_pixels(&pixels, output, image, cancel, force)
                     .await
@@ -540,6 +544,16 @@ mod tests {
             Ok::<_, io::Error>(out.into_inner())
         };
         let rgb = png(&rgba.to_rgb8().into())?;
+        let webp = |lossless: bool| {
+            let path = dir.path().join("source.webp");
+            let mut command = Command::new("cwebp");
+            command.args(["-quiet", if lossless { "-lossless" } else { "-noalpha" }]);
+            let input = dir.path().join("source.png");
+            std::fs::write(&input, png(&rgba)?)?;
+            let status = command.arg(&input).arg("-o").arg(&path).status()?;
+            assert!(status.success());
+            std::fs::read(path)
+        };
         // Each source, and whether its pixels can be shared with the encoder.
         let sources = [
             ("rgba", png(&rgba)?, true),
@@ -549,28 +563,50 @@ mod tests {
             ("standard-gamma", with_gamma(&rgb, 45_455), true),
             ("linear-gamma", with_gamma(&rgb, 100_000), false),
             ("sixteen-bit", png(&DynamicImage::ImageRgb16(wide))?, false),
+            ("lossless-webp", webp(true)?, false),
+            ("lossy-webp", webp(false)?, false),
         ];
-        let settings = ConvertSettings::Image(compressor_core::ResolvedSettings::default().image());
+        let default = compressor_core::ResolvedSettings::default().image();
+        let sharp = ImageSettings {
+            sharp_yuv: true,
+            ..default.clone()
+        };
+        let lossless = ImageSettings {
+            lossless: true,
+            ..default.clone()
+        };
         let token = CancellationToken::new();
         let mut encoded = Vec::new();
-        for (name, data, shared) in sources {
-            let source = dir.path().join(name);
-            std::fs::write(&source, data)?;
-            let pixels = WebpTransformer::pixels_for_encoder(&source, &token, &token).await;
-            assert_eq!(pixels.is_some(), shared, "{name}");
-            let [alone, together] = ["alone", "together"].map(|n| dir.path().join(n));
-            WebpTransformer
-                .transform(&source, &alone, &settings, &token)
-                .await?;
-            WebpTransformer
-                .convert(&source, &together, &settings, &token, &token)
-                .await
-                .map_err(io::Error::other)?;
-            encoded.push(std::fs::read(&together)?);
-            assert!(
-                std::fs::read(alone)? == encoded[encoded.len() - 1],
-                "{name}"
-            );
+        for image in [default, sharp, lossless] {
+            let rgb_only = image.sharp_yuv || image.lossless;
+            let settings = ConvertSettings::Image(image.clone());
+            for (name, data, shared) in &sources {
+                // The lossless check refuses these, because cwebp reads them
+                // differently from the decoder here.
+                if image.lossless && ["linear-gamma", "sixteen-bit"].contains(name) {
+                    continue;
+                }
+                let source = dir.path().join(name);
+                std::fs::write(&source, data)?;
+                let pixels =
+                    WebpTransformer::pixels_for_encoder(&source, &image, &token, &token).await;
+                // cwebp reads a WebP as RGB only for these settings.
+                let shared = *shared || (rgb_only && name.ends_with("webp"));
+                assert_eq!(pixels.is_some(), shared, "{name} {image:?}");
+                let [alone, together] = ["alone", "together"].map(|n| dir.path().join(n));
+                WebpTransformer
+                    .transform(&source, &alone, &settings, &token)
+                    .await?;
+                WebpTransformer
+                    .convert(&source, &together, &settings, &token, &token)
+                    .await
+                    .map_err(io::Error::other)?;
+                encoded.push(std::fs::read(&together)?);
+                assert!(
+                    std::fs::read(alone)? == encoded[encoded.len() - 1],
+                    "{name} {image:?}"
+                );
+            }
         }
         assert_eq!(encoded[1], encoded[4]);
         // Without the exception for gamma, this file would lose its correction.
