@@ -5,10 +5,13 @@ pub mod ctex;
 pub mod resource;
 pub mod texture_transform;
 pub mod vorbis;
+use rayon::prelude::*;
 use std::{
+    collections::{BTreeMap, HashSet},
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
-    path::Path,
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
 };
 
 fn invalid(message: &'static str) -> io::Error {
@@ -171,10 +174,10 @@ pub fn read_pack(path: &Path, start: u64, length: u64) -> io::Result<Pack> {
     if header.flags & 4 != 0 {
         return Err(invalid("sparse bundle pack"));
     }
-    let mut f = File::open(path)?;
+    let mut f = io::BufReader::new(File::open(path)?);
     let end = start
         .checked_add(length)
-        .filter(|end| *end <= f.metadata().map(|m| m.len()).unwrap_or(0))
+        .filter(|end| *end <= f.get_ref().metadata().map(|m| m.len()).unwrap_or(0))
         .ok_or_else(|| invalid("unreadable pack"))?;
     let directory = start
         .checked_add(header.directory_offset.unwrap_or(96))
@@ -237,123 +240,188 @@ pub fn read_pack(path: &Path, start: u64, length: u64) -> io::Result<Pack> {
 }
 
 pub fn read_member(path: &Path, member: &Member) -> io::Result<Vec<u8>> {
-    let mut f = File::open(path)?;
-    f.seek(SeekFrom::Start(member.offset))?;
+    read_member_at(&File::open(path)?, member)
+}
+
+/// Like [`read_member`] for an open pack, so that several threads can share it.
+pub fn read_member_at(file: &File, member: &Member) -> io::Result<Vec<u8>> {
     let n = usize::try_from(member.size).map_err(|_| invalid("member too large"))?;
     let mut data = vec![0; n];
-    f.read_exact(&mut data)?;
+    file.read_exact_at(&mut data, member.offset)?;
     Ok(data)
+}
+
+/// Members read and hashed together before they are written in order.
+const BATCH: u64 = 64 * 1024 * 1024;
+
+/// The path and content hash that each member of a written pack must have.
+type Expected = Vec<(String, blake3::Hash)>;
+
+/// Write `pack` with some members replaced, starting at the current position of
+/// `out`. Returns the length written and what the members must read back as.
+fn write_pack(
+    input: &File,
+    pack: &Pack,
+    out: &mut File,
+    replacements: &BTreeMap<String, PathBuf>,
+) -> io::Result<(u64, Expected)> {
+    use md5::{Digest, Md5};
+    let names: HashSet<&str> = pack.members.iter().map(|m| m.path.as_str()).collect();
+    if replacements
+        .keys()
+        .any(|name| !names.contains(name.as_str()))
+    {
+        return Err(invalid("replacement member missing"));
+    }
+    // Offsets in the directory count from the pack's file base.
+    let base = pack.header.file_base;
+    let start = pack.start;
+    if start != 0 && pack.header.format == 2 && pack.header.flags & 2 == 0 {
+        return Err(invalid("unreadable pack"));
+    }
+    let mut alignment = 32u64;
+    while alignment > 1
+        && (!base.is_multiple_of(alignment)
+            || pack
+                .members
+                .iter()
+                .any(|m| !(m.offset - start).is_multiple_of(alignment)))
+    {
+        alignment /= 2;
+    }
+    let origin = out.stream_position()?;
+    let mut prefix =
+        vec![0u8; usize::try_from(base).map_err(|_| invalid("pack header too large"))?];
+    input.read_exact_at(&mut prefix, start)?;
+    let mut out = BufWriter::with_capacity(1024 * 1024, out);
+    out.write_all(&prefix)?;
+    // From here on, member offsets are relative to the start of the new pack.
+    let mut position = base;
+    let mut members = pack.members.clone();
+    let mut hashes = vec![blake3::Hash::from([0u8; 32]); members.len()];
+    let mut order: Vec<usize> = (0..members.len()).collect();
+    order.sort_by_key(|i| members[*i].offset);
+    let pad = |out: &mut BufWriter<&mut File>, position: &mut u64| -> io::Result<()> {
+        let aligned = position.div_ceil(alignment) * alignment;
+        out.write_all(&[0; 32][..(aligned - *position) as usize])?;
+        *position = aligned;
+        Ok(())
+    };
+    let mut rest = order.as_slice();
+    while !rest.is_empty() {
+        let mut size = 0;
+        let count = rest
+            .iter()
+            .take_while(|&&i| {
+                let first = size == 0;
+                size += pack.members[i].size;
+                first || size <= BATCH
+            })
+            .count();
+        let (batch, later) = rest.split_at(count.max(1));
+        rest = later;
+        let read: Vec<_> = batch
+            .par_iter()
+            .map(|&i| {
+                let member = &pack.members[i];
+                let (data, md5) = match replacements.get(&member.path) {
+                    Some(path) => {
+                        let data = std::fs::read(path)?;
+                        let md5 = Md5::digest(&data).into();
+                        (data, md5)
+                    }
+                    None => (read_member_at(input, member)?, member.md5),
+                };
+                let hash = blake3::hash(&data);
+                Ok((data, md5, hash))
+            })
+            .collect::<io::Result<_>>()?;
+        for (&i, (data, md5, hash)) in batch.iter().zip(read) {
+            pad(&mut out, &mut position)?;
+            members[i].offset = position;
+            members[i].size = data.len() as u64;
+            members[i].md5 = md5;
+            hashes[i] = hash;
+            out.write_all(&data)?;
+            position += data.len() as u64;
+        }
+    }
+    pad(&mut out, &mut position)?;
+    let directory = if pack.header.format == 2 {
+        96
+    } else {
+        position
+    };
+    let mut list = Vec::new();
+    list.extend((members.len() as u32).to_le_bytes());
+    for member in &members {
+        let name = member.path.as_bytes();
+        let n = (name.len() + 3) & !3;
+        list.extend((n as u32).to_le_bytes());
+        list.extend(name);
+        list.resize(list.len() + n - name.len(), 0);
+        list.extend((member.offset - base).to_le_bytes());
+        list.extend(member.size.to_le_bytes());
+        list.extend(member.md5);
+        list.extend(member.flags.to_le_bytes());
+    }
+    out.seek(SeekFrom::Start(origin + directory))?;
+    out.write_all(&list)?;
+    if pack.header.format >= 3 {
+        out.seek(SeekFrom::Start(origin + 32))?;
+        out.write_all(&directory.to_le_bytes())?;
+    }
+    let length = position.max(directory + list.len() as u64);
+    out.seek(SeekFrom::Start(origin + length))?;
+    out.flush()?;
+    Ok((
+        length,
+        members.into_iter().map(|m| m.path).zip(hashes).collect(),
+    ))
+}
+
+/// Read a written pack back and compare every member.
+fn check_pack(output: &Path, start: u64, length: u64, expected: &Expected) -> io::Result<()> {
+    let failed = || invalid("pack self-check failed");
+    let written = read_pack(output, start, length)?;
+    if written.members.len() != expected.len() {
+        return Err(failed());
+    }
+    let file = File::open(output)?;
+    written
+        .members
+        .par_iter()
+        .zip(expected)
+        .try_for_each(|(member, (path, hash))| {
+            if member.path != *path || blake3::hash(&read_member_at(&file, member)?) != *hash {
+                return Err(failed());
+            }
+            Ok(())
+        })
 }
 
 /// Rebuild a standalone pack and verify every member before returning.
 pub fn rebuild_pack(
     input: &Path,
     output: &Path,
-    replacements: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    replacements: &BTreeMap<String, PathBuf>,
 ) -> io::Result<()> {
-    use md5::{Digest, Md5};
-    use std::io::Write;
     let (start, len) = locate_trailer(input)?.ok_or_else(|| invalid("unreadable pack"))?;
     if start != 0 {
         return Err(invalid("embedded pack requires executable rewriting"));
     }
     let pack = read_pack(input, start, len)?;
-    if replacements
-        .keys()
-        .any(|name| !pack.members.iter().any(|member| &member.path == name))
-    {
-        return Err(invalid("replacement member missing"));
-    }
-    if replacements.is_empty() {
+    let source = File::open(input)?;
+    let expected = if replacements.is_empty() {
         std::fs::copy(input, output)?;
-        let copied = read_pack(output, 0, std::fs::metadata(output)?.len())?;
-        for (before, after) in pack.members.iter().zip(&copied.members) {
-            if before.path != after.path
-                || blake3::hash(&read_member(input, before)?)
-                    != blake3::hash(&read_member(output, after)?)
-            {
-                return Err(invalid("pack self-check failed"));
-            }
-        }
-        return Ok(());
-    }
-    let mut input_file = File::open(input)?;
-    let mut alignment = 32u64;
-    while alignment > 1
-        && (pack.header.file_base % alignment != 0
-            || pack
-                .members
-                .iter()
-                .any(|m| (m.offset - start) % alignment != 0))
-    {
-        alignment /= 2;
-    }
-    let base = pack.header.file_base;
-    let mut prefix =
-        vec![0u8; usize::try_from(base).map_err(|_| invalid("pack header too large"))?];
-    input_file.read_exact(&mut prefix)?;
-    let mut out = File::create(output)?;
-    out.write_all(&prefix)?;
-    let mut members = pack.members.clone();
-    let mut order: Vec<usize> = (0..members.len()).collect();
-    order.sort_by_key(|i| members[*i].offset);
-    let mut hashes = Vec::with_capacity(members.len());
-    hashes.resize(members.len(), blake3::Hash::from([0u8; 32]));
-    for i in order {
-        let current = out.stream_position()?;
-        let aligned = current.div_ceil(alignment) * alignment;
-        if aligned > current {
-            out.write_all(&vec![0; (aligned - current) as usize])?;
-        }
-        members[i].offset = aligned;
-        let data = if let Some(path) = replacements.get(&members[i].path) {
-            let bytes = std::fs::read(path)?;
-            members[i].md5 = Md5::digest(&bytes).into();
-            bytes
-        } else {
-            read_member(input, &pack.members[i])?
-        };
-        members[i].size = data.len() as u64;
-        hashes[i] = blake3::hash(&data);
-        out.write_all(&data)?;
-    }
-    let current = out.stream_position()?;
-    let aligned = current.div_ceil(alignment) * alignment;
-    if aligned > current {
-        out.write_all(&vec![0; (aligned - current) as usize])?;
-    }
-    let directory = if pack.header.format == 2 { 96 } else { aligned };
-    out.seek(SeekFrom::Start(directory))?;
-    out.write_all(&(members.len() as u32).to_le_bytes())?;
-    for member in &members {
-        let name = member.path.as_bytes();
-        let n = (name.len() + 3) & !3;
-        out.write_all(&(n as u32).to_le_bytes())?;
-        out.write_all(name)?;
-        out.write_all(&vec![0; n - name.len()])?;
-        out.write_all(&(member.offset - base).to_le_bytes())?;
-        out.write_all(&member.size.to_le_bytes())?;
-        out.write_all(&member.md5)?;
-        out.write_all(&member.flags.to_le_bytes())?;
-    }
-    if pack.header.format >= 3 {
-        out.seek(SeekFrom::Start(32))?;
-        out.write_all(&directory.to_le_bytes())?;
-    }
-    out.flush()?;
-    drop(out);
-    let rebuilt = read_pack(output, 0, std::fs::metadata(output)?.len())?;
-    if rebuilt.members.len() != members.len() {
-        return Err(invalid("pack self-check failed"));
-    }
-    for (i, member) in rebuilt.members.iter().enumerate() {
-        if member.path != members[i].path
-            || blake3::hash(&read_member(output, member)?) != hashes[i]
-        {
-            return Err(invalid("pack self-check failed"));
-        }
-    }
-    Ok(())
+        pack.members
+            .par_iter()
+            .map(|m| Ok((m.path.clone(), blake3::hash(&read_member_at(&source, m)?))))
+            .collect::<io::Result<_>>()?
+    } else {
+        write_pack(&source, &pack, &mut File::create(output)?, replacements)?.1
+    };
+    check_pack(output, 0, std::fs::metadata(output)?.len(), &expected)
 }
 
 /// Return the PE section size field for an unsigned embedded-pack host.
@@ -411,40 +479,30 @@ pub fn validate_embedded_host(input: &Path, start: u64) -> io::Result<Option<u64
 pub fn rebuild_embedded(
     input: &Path,
     output: &Path,
-    replacements: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    replacements: &BTreeMap<String, PathBuf>,
 ) -> io::Result<()> {
-    use std::io::Write;
     let (start, length) = locate_trailer(input)?.ok_or_else(|| invalid("unreadable pack"))?;
     if start == 0 {
         return Err(invalid("unsupported executable format"));
     }
     let section_size_offset = validate_embedded_host(input, start)?;
+    let pack = read_pack(input, start, length)?;
     let mut source = File::open(input)?;
-    let source_pack = tempfile::NamedTempFile::new()?;
-    let built_pack = tempfile::NamedTempFile::new()?;
-    source.seek(SeekFrom::Start(start))?;
-    io::copy(&mut (&mut source).take(length), &mut source_pack.reopen()?)?;
-    rebuild_pack(source_pack.path(), built_pack.path(), replacements)?;
-    source.seek(SeekFrom::Start(0))?;
     let mut out = File::create(output)?;
     io::copy(&mut (&mut source).take(start), &mut out)?;
-    io::copy(&mut File::open(built_pack.path())?, &mut out)?;
-    let pack_end = out.stream_position()?;
-    let padding = (8 - (pack_end - start) % 8) % 8;
-    out.write_all(&vec![0; padding as usize])?;
-    let pack_size = out.stream_position()? - start;
+    let (written, expected) = write_pack(&source, &pack, &mut out, replacements)?;
+    let pack_size = written.next_multiple_of(8);
+    out.write_all(&[0; 8][..(pack_size - written) as usize])?;
     out.write_all(&pack_size.to_le_bytes())?;
     out.write_all(b"GDPC")?;
-    let tail = out.stream_position()? - start;
     if let Some(offset) = section_size_offset {
         out.seek(SeekFrom::Start(offset))?;
         out.write_all(
-            &u32::try_from(tail)
+            &u32::try_from(pack_size + 12)
                 .map_err(|_| invalid("pack section too large"))?
                 .to_le_bytes(),
         )?;
     }
-    out.flush()?;
     drop(out);
     let (found, rebuilt_len) =
         locate_trailer(output)?.ok_or_else(|| invalid("pack self-check failed"))?;
@@ -453,24 +511,7 @@ pub fn rebuild_embedded(
     {
         return Err(invalid("pack self-check failed"));
     }
-    let rebuilt = read_pack(output, found, rebuilt_len)?;
-    let expected = read_pack(
-        built_pack.path(),
-        0,
-        std::fs::metadata(built_pack.path())?.len(),
-    )?;
-    if rebuilt.members.len() != expected.members.len() {
-        return Err(invalid("pack self-check failed"));
-    }
-    for (a, b) in rebuilt.members.iter().zip(&expected.members) {
-        if a.path != b.path
-            || blake3::hash(&read_member(output, a)?)
-                != blake3::hash(&read_member(built_pack.path(), b)?)
-        {
-            return Err(invalid("pack self-check failed"));
-        }
-    }
-    Ok(())
+    check_pack(output, found, rebuilt_len, &expected)
 }
 
 pub struct GodotPackFormat;

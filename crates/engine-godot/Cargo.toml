@@ -12,6 +12,7 @@ compressor-media.workspace = true
 serde_json.workspace = true
 md-5 = "0.10"
 blake3.workspace = true
+rayon.workspace = true
 tempfile.workspace = true
 tokio-util.workspace = true
 

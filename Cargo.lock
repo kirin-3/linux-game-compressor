@@ -518,6 +518,7 @@ dependencies = [
  "compressor-test-fixtures",
  "image",
  "md-5",
+ "rayon",
  "serde_json",
  "tempfile",
  "tokio",
