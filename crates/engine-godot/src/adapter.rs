@@ -1,6 +1,7 @@
 use compressor_core::{
     registry::EngineAdapter, Action, EngineInfo, OptionKind, OptionSpec, ResolvedSettings,
 };
+use rayon::prelude::*;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -168,24 +169,28 @@ impl EngineAdapter for GodotAdapter {
         let (start, len) =
             crate::locate_trailer(&full)?.ok_or_else(|| io::Error::other("pack missing"))?;
         let pack = crate::read_pack(&full, start, len)?;
-        let mut out = Vec::with_capacity(pack.members.len());
-        for member in &pack.members {
-            let bytes = crate::read_member(&full, member)?;
-            let action = if member.flags & 1 != 0 {
-                Action::Copy {
-                    reason: "encrypted member".into(),
-                }
-            } else {
-                classify_member(&member.path, &bytes, settings)
-            };
-            out.push(compressor_core::registry::MemberPlan {
-                member: member.path.clone(),
-                size: member.size,
-                hash: blake3::hash(&bytes).to_hex().to_string(),
-                action,
-            });
-        }
-        Ok(Some(out))
+        let file = std::fs::File::open(&full)?;
+        let members = pack
+            .members
+            .par_iter()
+            .map(|member| {
+                let bytes = crate::read_member_at(&file, member)?;
+                let action = if member.flags & 1 != 0 {
+                    Action::Copy {
+                        reason: "encrypted member".into(),
+                    }
+                } else {
+                    classify_member(&member.path, &bytes, settings)
+                };
+                Ok(compressor_core::registry::MemberPlan {
+                    member: member.path.clone(),
+                    size: member.size,
+                    hash: blake3::hash(&bytes).to_hex().to_string(),
+                    action,
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Some(members))
     }
 }
 fn classify_member(name: &str, bytes: &[u8], settings: &ResolvedSettings) -> Action {
