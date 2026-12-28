@@ -170,28 +170,44 @@ impl EngineAdapter for GodotAdapter {
             crate::locate_trailer(&full)?.ok_or_else(|| io::Error::other("pack missing"))?;
         let pack = crate::read_pack(&full, start, len)?;
         let file = std::fs::File::open(&full)?;
+        // Only one very large member at a time is held in memory.
+        let large = std::sync::Mutex::new(());
         let members = pack
             .members
             .par_iter()
             .map(|member| {
-                let bytes = crate::read_member_at(&file, member)?;
-                let action = if member.flags & 1 != 0 {
-                    Action::Copy {
+                let (hash, action) = if member.flags & 1 != 0 {
+                    let action = Action::Copy {
                         reason: "encrypted member".into(),
-                    }
+                    };
+                    (crate::hash_member_at(&file, member)?, action)
+                } else if !depends_on_content(&member.path) {
+                    let action = classify_member(&member.path, &[], settings);
+                    (crate::hash_member_at(&file, member)?, action)
                 } else {
-                    classify_member(&member.path, &bytes, settings)
+                    let _turn = (member.size > crate::BATCH).then(|| large.lock());
+                    let bytes = crate::read_member_at(&file, member)?;
+                    let action = classify_member(&member.path, &bytes, settings);
+                    (blake3::hash(&bytes), action)
                 };
                 Ok(compressor_core::registry::MemberPlan {
                     member: member.path.clone(),
                     size: member.size,
-                    hash: blake3::hash(&bytes).to_hex().to_string(),
+                    hash: hash.to_hex().to_string(),
                     action,
                 })
             })
             .collect::<io::Result<_>>()?;
         Ok(Some(members))
     }
+}
+/// Resources that may hold audio.
+const RESOURCES: [&str; 4] = [".oggvorbisstr", ".mp3str", ".res", ".tres"];
+
+/// Whether [`classify_member`] looks at the bytes of a member with this name.
+fn depends_on_content(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".ctex") || RESOURCES.iter().any(|x| lower.ends_with(x))
 }
 fn classify_member(name: &str, bytes: &[u8], settings: &ResolvedSettings) -> Action {
     use compressor_core::{AudioCodec, AudioEncode, AudioProps, ConvertSettings, MediaKind};
@@ -241,10 +257,7 @@ fn classify_member(name: &str, bytes: &[u8], settings: &ResolvedSettings) -> Act
             reason: "unsupported audio resource".into(),
         };
     }
-    if ![".oggvorbisstr", ".mp3str", ".res", ".tres"]
-        .iter()
-        .any(|x| lower.ends_with(x))
-    {
+    if !RESOURCES.iter().any(|x| lower.ends_with(x)) {
         return Action::Copy {
             reason: "not a convertible resource".into(),
         };
@@ -364,6 +377,45 @@ pub(crate) mod tests {
             Action::Skip { reason } | Action::Copy { reason } => reason,
             _ => "convert".into(),
         }
+    }
+    #[test]
+    fn plans_members_the_same_with_or_without_their_content() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = ResolvedSettings::default();
+        let mut texture = b"GST2".to_vec();
+        texture.resize(36, 0);
+        for value in [1u32, 16 | 16 << 16, 0, 5, 5000] {
+            texture.extend(value.to_le_bytes());
+        }
+        texture.resize(texture.len() + 5000, 7);
+        let members: [(&str, &[u8]); 7] = [
+            ("a.CTEX", &texture),
+            ("b.ctex", b"broken"),
+            ("c.res", b"RSCC"),
+            ("d.gdc", b"script"),
+            ("e.sample", b"sound"),
+            ("f.ogv", &texture),
+            ("empty", b""),
+        ];
+        std::fs::write(
+            dir.path().join("game.pck"),
+            compressor_test_fixtures::godot_pack_members(&members),
+        )?;
+        let engine = GodotAdapter.detect(dir.path())?.unwrap();
+        let plans = GodotAdapter
+            .expand(dir.path(), Path::new("game.pck"), &engine, &settings)?
+            .unwrap();
+        assert_eq!(plans.len(), members.len());
+        for (plan, (name, bytes)) in plans.into_iter().zip(members) {
+            assert_eq!(plan.member, name);
+            assert_eq!(plan.hash, blake3::hash(bytes).to_hex().to_string());
+            assert_eq!(
+                reason(plan.action),
+                reason(classify_member(name, bytes, &settings)),
+                "{name}"
+            );
+        }
+        Ok(())
     }
     #[test]
     fn classifies_texture_and_misc_members() -> io::Result<()> {
