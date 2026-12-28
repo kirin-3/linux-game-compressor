@@ -1,7 +1,8 @@
 pub mod estimate;
 pub mod sample_limiter;
+mod verify;
 use compressor_core::{
-    planning::{build_plan, hash_input},
+    planning::build_plan,
     registry::{
         ArchiveRegistry, EngineRegistry, EnvelopeRegistry, PackRegistry, TransformerRegistry,
     },
@@ -11,7 +12,7 @@ use compressor_engine_renpy::RenpyAdapter;
 use compressor_media::{audio::AudioTransformer, webp::WebpTransformer, MediaCount};
 pub use estimate::{estimate, Estimate, EstimateOptions};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -546,12 +547,16 @@ pub async fn verify(output: &Path) -> io::Result<VerifyResult> {
     if !manifest.complete {
         result.errors.push("manifest marks job incomplete".into());
     }
+    let records: HashMap<_, _> = manifest
+        .entries
+        .iter()
+        .map(|record| ((&record.path, &record.member), record))
+        .collect();
     for entry in &manifest.plan.entries {
-        if !manifest.entries.iter().any(|record| {
-            record.path == entry.path
-                && record.member == entry.member
-                && record.input_hash == entry.hash
-        }) {
+        if records
+            .get(&(&entry.path, &entry.member))
+            .is_none_or(|record| record.input_hash != entry.hash)
+        {
             result.errors.push(format!(
                 "{}: missing manifest record",
                 compressor_core::journal::display_path(&entry.path, entry.member.as_deref())
@@ -560,6 +565,13 @@ pub async fn verify(output: &Path) -> io::Result<VerifyResult> {
             ));
         }
     }
+    let planned: HashMap<_, _> = manifest
+        .plan
+        .entries
+        .iter()
+        .filter(|entry| entry.member.is_none())
+        .map(|entry| (entry.path.0.as_path(), entry))
+        .collect();
     for archive in &manifest.plan.entries {
         let Action::Assemble {
             format, members, ..
@@ -567,10 +579,9 @@ pub async fn verify(output: &Path) -> io::Result<VerifyResult> {
         else {
             continue;
         };
-        if !manifest
-            .entries
-            .iter()
-            .any(|record| record.path == archive.path && record.outcome == "archived")
+        if records
+            .get(&(&archive.path, &None))
+            .is_none_or(|record| record.outcome != "archived")
         {
             continue;
         }
@@ -580,6 +591,24 @@ pub async fn verify(output: &Path) -> io::Result<VerifyResult> {
             .as_ref()
             .ok_or_else(|| io::Error::other("missing archive format"))
             .and_then(|h| h.read_directory(&path));
+        let directory: io::Result<HashMap<_, _>> = directory.map(|directory| {
+            directory
+                .into_iter()
+                .map(|member| (member.name.clone(), member))
+                .collect()
+        });
+        // Hash the members together. If that fails, each is hashed alone
+        // below, to find out which of them are damaged.
+        let mut hashes = HashMap::new();
+        if let (Some(handler), Ok(directory)) = (&handler, &directory) {
+            let present: Vec<_> = members
+                .iter()
+                .filter_map(|name| directory.get(name).cloned())
+                .collect();
+            if let Ok(found) = handler.hash_members(&path, &present) {
+                hashes.extend(present.into_iter().map(|member| member.name).zip(found));
+            }
+        }
         for name in members {
             let label = format!("{}::{name}", archive.path.0.display());
             let relative = archive.path.0.parent().unwrap_or(Path::new("")).join(name);
@@ -589,13 +618,17 @@ pub async fn verify(output: &Path) -> io::Result<VerifyResult> {
                     relative.display()
                 ));
             }
-            let planned = manifest.plan.entries.iter().find(|entry| entry.path.0 == relative && matches!(&entry.action, Action::Archive { archive: target } if target == &archive.path));
+            let planned = planned.get(relative.as_path()).filter(|entry| {
+                matches!(&entry.action, Action::Archive { archive: target } if target == &archive.path)
+            });
             let checked = match (&handler, &directory, planned) {
                 (Some(handler), Ok(directory), Some(planned)) => directory
-                    .iter()
-                    .find(|item| &item.name == name)
+                    .get(name)
                     .ok_or_else(|| io::Error::other("member missing"))
-                    .and_then(|item| handler.hash_member(&path, item))
+                    .and_then(|member| match hashes.remove(name) {
+                        Some(found) => Ok(found),
+                        None => handler.hash_member(&path, member),
+                    })
                     .and_then(|(size, hash)| {
                         if size == planned.size && hash == planned.hash {
                             Ok(())
@@ -611,216 +644,15 @@ pub async fn verify(output: &Path) -> io::Result<VerifyResult> {
             }
         }
     }
-    let mut directories = std::collections::HashMap::new();
-    for entry in &manifest.entries {
-        if entry.outcome == "removed" && entry.member.is_none() {
-            result.checked += 1;
-            if std::fs::symlink_metadata(output.join(&entry.path.0)).is_ok() {
-                result
-                    .errors
-                    .push(format!("{}: removed file exists", entry.path.0.display()));
-            }
-            continue;
-        }
-        let Some(hash) = &entry.output_hash else {
-            continue;
-        };
-        result.checked += 1;
-        let path = output.join(&entry.path.0);
-        if let Some(member_name) = &entry.member {
-            if !entry.outcome.starts_with("converted") {
-                result.checked -= 1;
-                continue;
-            }
-            let name = compressor_core::journal::display_path(&entry.path, Some(member_name));
-            let pack_record = manifest
-                .entries
-                .iter()
-                .find(|r| r.path == entry.path && r.member.is_none());
-            if pack_record.is_some_and(|r| r.failure) {
-                continue;
-            }
-            let format = manifest.plan.entries.iter().find_map(|p| {
-                if p.path == entry.path && p.member.is_none() {
-                    if let Action::Rebuild { format } = &p.action {
-                        Some(format.as_str())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            });
-            let Some(handler) = format.and_then(|format| pack_registry().get(format)) else {
-                result
-                    .errors
-                    .push(format!("{}: missing pack format", name.0.display()));
-                continue;
-            };
-            if !directories.contains_key(&entry.path) {
-                match handler.read_directory(&path) {
-                    Ok(directory) => {
-                        directories.insert(entry.path.clone(), directory);
-                    }
-                    Err(error) => {
-                        result.errors.push(format!("{}: {error}", name.0.display()));
-                        continue;
-                    }
-                }
-            }
-            let bytes = directories[&entry.path]
-                .iter()
-                .find(|m| &m.name == member_name)
-                .ok_or_else(|| io::Error::other("member missing"))
-                .and_then(|member| handler.read_member(&path, member));
-            let bytes = match bytes {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    result.errors.push(format!("{}: {e}", name.0.display()));
-                    continue;
-                }
-            };
-            if blake3::hash(&bytes).to_hex().as_str() != hash {
-                result
-                    .errors
-                    .push(format!("{}: hash mismatch", name.0.display()));
-                continue;
-            }
-            if entry.outcome.starts_with("converted") {
-                let planned = manifest
-                    .plan
-                    .entries
-                    .iter()
-                    .find(|p| p.path == entry.path && p.member == entry.member);
-                let checked = match planned.map(|p| &p.action) {
-                    Some(Action::Convert {
-                        encoder, settings, ..
-                    }) => {
-                        match registry().get(encoder) {
-                            Some(transformer) => {
-                                let file = tempfile::NamedTempFile::new()?;
-                                std::fs::write(file.path(), bytes)?;
-                                // A matching hash identifies the bytes already checked against their source at conversion time.
-                                transformer
-                                    .validate(
-                                        file.path(),
-                                        file.path(),
-                                        settings,
-                                        &CancellationToken::new(),
-                                    )
-                                    .await
-                            }
-                            None => Err(io::Error::other("missing transformer")),
-                        }
-                    }
-                    _ => Err(io::Error::other("missing conversion settings")),
-                };
-                if let Err(e) = checked {
-                    result.errors.push(format!("{}: {e}", name.0.display()));
-                }
-            }
-            continue;
-        }
-        match hash_input(&path) {
-            Ok((_, actual)) if &actual == hash => {}
-            _ => {
-                result
-                    .errors
-                    .push(format!("{}: hash mismatch", entry.path.0.display()));
-                continue;
-            }
-        }
-        if entry.outcome.starts_with("converted") {
-            let action = manifest
-                .plan
-                .entries
-                .iter()
-                .find(|planned| planned.path == entry.path)
-                .map(|planned| &planned.action);
-            let checked = match action {
-                Some(Action::Convert {
-                    encoder,
-                    settings,
-                    envelope: Some(envelope),
-                    ..
-                }) => {
-                    match (
-                        registry().get(encoder),
-                        envelope_registry().get(&envelope.format),
-                    ) {
-                        (Some(transformer), Some(handler)) => {
-                            let source =
-                                std::fs::read(manifest.plan.input_root.0.join(&entry.path.0))
-                                    .and_then(|b| handler.unwrap(&b, &envelope.params));
-                            let result_bytes = std::fs::read(&path)
-                                .and_then(|b| handler.unwrap(&b, &envelope.params));
-                            match (source, result_bytes) {
-                                (Ok(source), Ok(result_bytes)) => {
-                                    let input_temp = tempfile::NamedTempFile::new()?;
-                                    let output_temp = tempfile::NamedTempFile::new()?;
-                                    std::fs::write(input_temp.path(), source)?;
-                                    std::fs::write(output_temp.path(), result_bytes)?;
-                                    transformer
-                                        .validate(
-                                            input_temp.path(),
-                                            output_temp.path(),
-                                            settings,
-                                            &CancellationToken::new(),
-                                        )
-                                        .await
-                                }
-                                (Err(e), _) | (_, Err(e)) => Err(e),
-                            }
-                        }
-                        _ => Err(io::Error::other("missing transformer or envelope")),
-                    }
-                }
-                Some(Action::Convert {
-                    encoder,
-                    settings: settings @ compressor_core::ConvertSettings::Video(_),
-                    ..
-                }) => match registry().get(encoder) {
-                    Some(transformer) => {
-                        transformer
-                            .validate(
-                                &manifest.plan.input_root.0.join(&entry.path.0),
-                                &path,
-                                settings,
-                                &CancellationToken::new(),
-                            )
-                            .await
-                    }
-                    None => Err(io::Error::other("missing transformer")),
-                },
-                Some(Action::Convert {
-                    settings: compressor_core::ConvertSettings::Image(_),
-                    ..
-                }) => WebpTransformer::validate_output(&path, &CancellationToken::new()).await,
-                Some(Action::Convert {
-                    settings: settings @ compressor_core::ConvertSettings::Audio(_),
-                    ..
-                }) => {
-                    AudioTransformer::validate_output(
-                        &path,
-                        settings,
-                        &CancellationToken::new(),
-                        &CancellationToken::new(),
-                    )
-                    .await
-                }
-                _ => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "missing conversion settings",
-                )),
-            };
-            if let Err(e) = checked {
-                result
-                    .errors
-                    .push(format!("{}: {e}", entry.path.0.display()));
-            }
-        }
+    drop((records, planned));
+    let context = Arc::new(verify::Outputs::new(output, manifest));
+    let checks = context.check_all().await?;
+    for check in checks.into_iter().flatten() {
+        result.checked += check.counted as usize;
+        result.errors.extend(check.error);
     }
-    verify_pairs(output, &manifest, &mut result).await?;
+    let manifest = &context.manifest;
+    verify_pairs(output, manifest, &mut result).await?;
     Ok(result)
 }
 
