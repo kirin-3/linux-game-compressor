@@ -1,9 +1,15 @@
+use crate::pixels::{can_share, parse_pam, Pixels};
 use compressor_core::{
-    process::run_process,
-    registry::{Operation, Transformer},
+    process::{run_process, run_process_with, ProcessIo, ProcessOutput},
+    registry::{Conversion, ConvertError, Operation, Transformer},
     ConvertSettings, ImageSettings, MediaKind, ToolSpec,
 };
-use std::{ffi::OsString, io, path::Path, process::Command};
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    path::Path,
+    process::Command,
+};
 use tokio_util::sync::CancellationToken;
 
 pub struct WebpTransformer;
@@ -19,6 +25,15 @@ impl WebpTransformer {
                 "encoder paths must be absolute",
             ));
         }
+        let mut args = Self::options(settings);
+        args.extend([
+            source.as_os_str().to_owned(),
+            "-o".into(),
+            output.as_os_str().to_owned(),
+        ]);
+        Ok(args)
+    }
+    fn options(settings: &ImageSettings) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec![
             "-quiet".into(),
             "-metadata".into(),
@@ -40,34 +55,117 @@ impl WebpTransformer {
         if settings.sharp_yuv && !settings.lossless {
             args.push("-sharp_yuv".into());
         }
-        args.extend([
-            source.as_os_str().to_owned(),
-            "-o".into(),
-            output.as_os_str().to_owned(),
-        ]);
-        Ok(args)
+        args
     }
-    /// Decode a WebP fully, for verifying an already validated output by hash.
-    pub async fn validate_output(output: &Path, cancel: &CancellationToken) -> io::Result<()> {
-        let pam = tempfile::NamedTempFile::new()?;
-        let args = [
-            std::ffi::OsStr::new("-quiet"),
-            std::ffi::OsStr::new("-pam"),
-            output.as_os_str(),
-            std::ffi::OsStr::new("-o"),
-            pam.path().as_os_str(),
-        ];
-        let result = run_process("dwebp".as_ref(), args, cancel, &CancellationToken::new()).await?;
+    /// Encode pixels that were already decoded, saving cwebp from doing it again.
+    async fn encode_pixels(
+        pixels: &Pixels,
+        output: &Path,
+        settings: &ImageSettings,
+        cancel: &CancellationToken,
+        force: &CancellationToken,
+    ) -> io::Result<()> {
+        let mut args = Self::options(settings);
+        args.extend(["-o".into(), output.as_os_str().to_owned()]);
+        args.extend(["--".into(), "-".into()]);
+        let streams = ProcessIo {
+            input: Some(pixels.pam()),
+            capture_stdout: false,
+        };
+        let result = run_process_with("cwebp".as_ref(), args, streams, cancel, force).await?;
+        Self::check_encoder(&result)
+    }
+    async fn encode_file(
+        source: &Path,
+        output: &Path,
+        settings: &ImageSettings,
+        cancel: &CancellationToken,
+        force: &CancellationToken,
+    ) -> io::Result<()> {
+        let args = Self::arguments(source, output, settings)?;
+        let result = run_process("cwebp".as_ref(), args, cancel, force).await?;
+        Self::check_encoder(&result)
+    }
+    fn check_encoder(result: &ProcessOutput) -> io::Result<()> {
         if result.cancelled {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         if !result.status.success() {
             return Err(io::Error::other(format!(
-                "decode failed: {}",
+                "cwebp: {}",
                 String::from_utf8_lossy(&result.stderr)
             )));
         }
         Ok(())
+    }
+    /// Decode a WebP with dwebp into a PAM file in memory.
+    async fn decode_webp(
+        path: &Path,
+        cancel: &CancellationToken,
+        force: &CancellationToken,
+    ) -> io::Result<Vec<u8>> {
+        let args: [&OsStr; 5] = [
+            "-quiet".as_ref(),
+            "-pam".as_ref(),
+            path.as_os_str(),
+            "-o".as_ref(),
+            "-".as_ref(),
+        ];
+        let streams = ProcessIo {
+            input: None,
+            capture_stdout: true,
+        };
+        let result = run_process_with("dwebp".as_ref(), args, streams, cancel, force).await?;
+        check_decoder(&result)?;
+        Ok(result.stdout)
+    }
+    /// The source's pixels, if encoding them gives the same result as encoding
+    /// the file and they are not too large to keep in memory meanwhile.
+    async fn pixels_for_encoder(
+        source: &Path,
+        cancel: &CancellationToken,
+        force: &CancellationToken,
+    ) -> Option<Pixels> {
+        let path = source.to_owned();
+        let (webp, pixels) = tokio::task::spawn_blocking(move || {
+            let format = crate::detect(&path).ok()?;
+            if !can_share(&path) {
+                return None;
+            }
+            match format {
+                crate::ImageFormat::Png => Some((false, Pixels::read_png_for_encoder(&path))),
+                crate::ImageFormat::Webp => Some((true, None)),
+                _ => None,
+            }
+        })
+        .await
+        .ok()??;
+        if webp {
+            let pam = Self::decode_webp(source, cancel, force).await.ok()?;
+            return Pixels::from_pam(pam).ok();
+        }
+        pixels
+    }
+    /// Decode `output` with dwebp and compare it with the source's pixels.
+    async fn check_output(
+        source: Pixels,
+        output: &Path,
+        lossless: bool,
+        cancel: &CancellationToken,
+        force: &CancellationToken,
+    ) -> io::Result<()> {
+        let decoded = Self::decode_webp(output, cancel, force).await?;
+        let output = output.to_owned();
+        tokio::task::spawn_blocking(move || validate_decoded(&source, &output, &decoded, lossless))
+            .await
+            .map_err(io::Error::other)?
+    }
+    /// Decode a WebP fully, for verifying an already validated output by hash.
+    pub async fn validate_output(output: &Path, cancel: &CancellationToken) -> io::Result<()> {
+        // Without -o, dwebp decodes the image and writes nothing.
+        let args: [&OsStr; 2] = ["-quiet".as_ref(), output.as_os_str()];
+        let result = run_process("dwebp".as_ref(), args, cancel, &CancellationToken::new()).await?;
+        check_decoder(&result)
     }
     pub fn version() -> io::Result<String> {
         let output = Command::new("cwebp")
@@ -122,17 +220,7 @@ impl Transformer for WebpTransformer {
                     "expected image settings",
                 ));
             };
-            let args = Self::arguments(source, output, image)?;
-            let result = run_process("cwebp".as_ref(), args, cancel, force).await?;
-            if result.cancelled {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-            }
-            if !result.status.success() {
-                return Err(io::Error::other(format!(
-                    "cwebp: {}",
-                    String::from_utf8_lossy(&result.stderr)
-                )));
-            }
+            Self::encode_file(source, output, image, cancel, force).await?;
             Ok(Some("metadata dropped".into()))
         })
     }
@@ -164,94 +252,87 @@ impl Transformer for WebpTransformer {
                     "expected image settings",
                 ));
             };
-            let lossless = image.lossless;
-            if matches!(
-                crate::detect(source)?,
-                crate::ImageFormat::AnimatedPng | crate::ImageFormat::AnimatedWebp
-            ) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "animated image"));
-            }
-            let pam = tempfile::NamedTempFile::new_in(output.parent().unwrap_or(Path::new(".")))?;
-            let args = [
-                std::ffi::OsStr::new("-quiet"),
-                std::ffi::OsStr::new("-pam"),
-                output.as_os_str(),
-                std::ffi::OsStr::new("-o"),
-                pam.path().as_os_str(),
-            ];
-            let result = run_process("dwebp".as_ref(), args, cancel, force).await?;
-            if result.cancelled {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-            }
-            if !result.status.success() {
-                return Err(io::Error::other(format!(
-                    "decode failed: {}",
-                    String::from_utf8_lossy(&result.stderr)
-                )));
-            }
             let source = source.to_owned();
-            let output = output.to_owned();
-            let pam_path = pam.path().to_owned();
-            tokio::task::spawn_blocking(move || {
-                validate_decoded(&source, &output, &pam_path, lossless)
-            })
-            .await
-            .map_err(io::Error::other)?
+            let source = tokio::task::spawn_blocking(move || Pixels::read(&source))
+                .await
+                .map_err(io::Error::other)??;
+            Self::check_output(source, output, image.lossless, cancel, force).await
+        })
+    }
+    fn convert<'a>(
+        &'a self,
+        source: &'a Path,
+        output: &'a Path,
+        settings: &'a ConvertSettings,
+        cancel: &'a CancellationToken,
+        force: &'a CancellationToken,
+    ) -> Conversion<'a> {
+        Box::pin(async move {
+            let ConvertSettings::Image(image) = settings else {
+                return Err(ConvertError::Encoder(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected image settings",
+                )));
+            };
+            // Decode the source once, for both the encoder and the check.
+            let pixels = Self::pixels_for_encoder(source, cancel, force).await;
+            if let Some(pixels) = pixels {
+                if Self::encode_pixels(&pixels, output, image, cancel, force)
+                    .await
+                    .is_ok()
+                {
+                    Self::check_output(pixels, output, image.lossless, cancel, force)
+                        .await
+                        .map_err(ConvertError::Validation)?;
+                    return Ok(Some("metadata dropped".into()));
+                }
+            }
+            let note = self
+                .transform_with_force(source, output, settings, cancel, force)
+                .await
+                .map_err(ConvertError::Encoder)?;
+            tokio::fs::metadata(output)
+                .await
+                .map_err(ConvertError::NoOutput)?;
+            self.validate_with_force(source, output, settings, cancel, force)
+                .await
+                .map_err(ConvertError::Validation)?;
+            Ok(note)
         })
     }
 }
 
-fn validate_decoded(source: &Path, output: &Path, pam: &Path, lossless: bool) -> io::Result<()> {
-    let source = image::ImageReader::open(source)?
-        .with_guessed_format()?
-        .decode()
-        .map_err(|e| io::Error::other(format!("decode failed: {e}")))?
-        .into_rgba8();
-    let bytes = std::fs::read(pam)?;
-    let marker = b"ENDHDR\n";
-    let end = bytes
-        .windows(marker.len())
-        .position(|part| part == marker)
-        .ok_or_else(|| io::Error::other("decode failed: invalid PAM header"))?
-        + marker.len();
-    let header = std::str::from_utf8(&bytes[..end]).map_err(io::Error::other)?;
-    if !header.starts_with("P7\n") {
-        return Err(io::Error::other("decode failed: invalid PAM signature"));
+fn check_decoder(result: &ProcessOutput) -> io::Result<()> {
+    if result.cancelled {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
-    let number = |key: &str| -> io::Result<usize> {
-        header
-            .lines()
-            .find_map(|l| l.strip_prefix(key).and_then(|v| v.trim().parse().ok()))
-            .ok_or_else(|| io::Error::other("decode failed: invalid PAM header"))
-    };
-    let width = number("WIDTH ")?;
-    let height = number("HEIGHT ")?;
-    let depth = number("DEPTH ")?;
-    let max = number("MAXVAL ")?;
-    if width != source.width() as usize || height != source.height() as usize {
+    if !result.status.success() {
+        return Err(io::Error::other(format!(
+            "decode failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        )));
+    }
+    Ok(())
+}
+
+fn validate_decoded(
+    source: &Pixels,
+    output: &Path,
+    decoded: &[u8],
+    lossless: bool,
+) -> io::Result<()> {
+    let decoded = parse_pam(decoded)?;
+    if decoded.width != source.width() || decoded.height != source.height() {
         return Err(io::Error::other("dimensions changed"));
     }
-    if max != 255
-        || (depth != 3 && depth != 4)
-        || width.checked_mul(height).and_then(|n| n.checked_mul(depth)) != Some(bytes.len() - end)
-    {
-        return Err(io::Error::other("decode failed: invalid PAM data"));
+    if lossless && !source.same_visible_pixels(&decoded) {
+        return Err(io::Error::other("pixels changed"));
     }
-    if lossless {
-        for (index, pixel) in source.pixels().enumerate() {
-            let result = &bytes[end + index * depth..end + (index + 1) * depth];
-            let alpha = if depth == 4 { result[3] } else { 255 };
-            if pixel[3] != alpha || (pixel[3] != 0 && pixel.0[..3] != result[..3]) {
-                return Err(io::Error::other("pixels changed"));
-            }
+    if source.has_transparency() {
+        if !webp_has_alpha(output)? {
+            return Err(io::Error::other("alpha channel lost"));
         }
-    }
-    let transparent = source.pixels().any(|p| p[3] < 255);
-    if transparent && !webp_has_alpha(output)? {
-        return Err(io::Error::other("alpha channel lost"));
-    }
-    for (index, pixel) in source.pixels().enumerate() {
-        if pixel[3] == 0 && (depth != 4 || bytes[end + index * depth + 3] != 0) {
+        if !source.keeps_transparent_pixels(&decoded) {
             return Err(io::Error::other("transparent pixels changed"));
         }
     }
@@ -419,6 +500,81 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("decode failed"));
+        Ok(())
+    }
+
+    /// `png` with a gAMA chunk after its header.
+    fn with_gamma(png: &[u8], gamma: u32) -> Vec<u8> {
+        let mut chunk = b"gAMA".to_vec();
+        chunk.extend(gamma.to_be_bytes());
+        let crc = !chunk.iter().fold(u32::MAX, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+            })
+        });
+        let mut out = png[..33].to_vec();
+        out.extend(4u32.to_be_bytes());
+        out.extend(chunk);
+        out.extend(crc.to_be_bytes());
+        out.extend(&png[33..]);
+        out
+    }
+
+    #[tokio::test]
+    async fn shared_pixels_encode_to_the_same_file() -> io::Result<()> {
+        use image::{DynamicImage, ImageBuffer};
+        let dir = tempfile::tempdir()?;
+        let rgba = image::RgbaImage::from_fn(90, 70, |x, y| {
+            let alpha = if x < 20 { 0 } else { (y * 3) as u8 };
+            image::Rgba([(x * 2) as u8, (y * 3) as u8, (x * y) as u8, alpha])
+        });
+        let rgba = DynamicImage::from(rgba);
+        let wide = ImageBuffer::from_fn(40, 30, |x, y| {
+            image::Rgb([(x * 1601) as u16, (y * 2003) as u16, (x * y * 50) as u16])
+        });
+        let png = |image: &DynamicImage| {
+            let mut out = io::Cursor::new(Vec::new());
+            image
+                .write_to(&mut out, image::ImageFormat::Png)
+                .map_err(io::Error::other)?;
+            Ok::<_, io::Error>(out.into_inner())
+        };
+        let rgb = png(&rgba.to_rgb8().into())?;
+        // Each source, and whether its pixels can be shared with the encoder.
+        let sources = [
+            ("rgba", png(&rgba)?, true),
+            ("rgb", rgb.clone(), true),
+            ("gray", png(&rgba.to_luma8().into())?, true),
+            ("gray-alpha", png(&rgba.to_luma_alpha8().into())?, true),
+            ("standard-gamma", with_gamma(&rgb, 45_455), true),
+            ("linear-gamma", with_gamma(&rgb, 100_000), false),
+            ("sixteen-bit", png(&DynamicImage::ImageRgb16(wide))?, false),
+        ];
+        let settings = ConvertSettings::Image(compressor_core::ResolvedSettings::default().image());
+        let token = CancellationToken::new();
+        let mut encoded = Vec::new();
+        for (name, data, shared) in sources {
+            let source = dir.path().join(name);
+            std::fs::write(&source, data)?;
+            let pixels = WebpTransformer::pixels_for_encoder(&source, &token, &token).await;
+            assert_eq!(pixels.is_some(), shared, "{name}");
+            let [alone, together] = ["alone", "together"].map(|n| dir.path().join(n));
+            WebpTransformer
+                .transform(&source, &alone, &settings, &token)
+                .await?;
+            WebpTransformer
+                .convert(&source, &together, &settings, &token, &token)
+                .await
+                .map_err(io::Error::other)?;
+            encoded.push(std::fs::read(&together)?);
+            assert!(
+                std::fs::read(alone)? == encoded[encoded.len() - 1],
+                "{name}"
+            );
+        }
+        assert_eq!(encoded[1], encoded[4]);
+        // Without the exception for gamma, this file would lose its correction.
+        assert_ne!(encoded[1], encoded[5]);
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 //! Content-based image detection and WebP conversion.
 
 pub mod audio;
+mod pixels;
 pub mod video;
 pub mod webp;
 use std::{
