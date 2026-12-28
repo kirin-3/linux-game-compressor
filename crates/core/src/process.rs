@@ -3,15 +3,33 @@ use std::{
     ffi::OsStr,
     io,
     process::{ExitStatus, Stdio},
+    sync::Arc,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{ChildStderr, Command},
+};
 use tokio_util::sync::CancellationToken;
+
+const STDERR_TAIL: usize = 65536;
 
 pub struct ProcessOutput {
     pub status: ExitStatus,
+    /// Everything the program wrote to stdout, when it was captured.
+    pub stdout: Vec<u8>,
+    /// The last 64 KiB the program wrote to stderr.
     pub stderr: Vec<u8>,
     pub cancelled: bool,
+}
+
+/// What to connect to a program's stdin and stdout; both are closed by default.
+#[derive(Default)]
+pub struct ProcessIo {
+    /// Bytes written to the program's stdin.
+    pub input: Option<Arc<Vec<u8>>>,
+    /// Collect stdout instead of discarding it.
+    pub capture_stdout: bool,
 }
 
 /// Run a program in a separate Unix process group; never invoke a shell implicitly.
@@ -25,14 +43,49 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_process_with(program, args, ProcessIo::default(), cancel, force).await
+}
+
+async fn read_tail(mut stderr: ChildStderr) -> io::Result<Vec<u8>> {
+    let mut tail = VecDeque::with_capacity(STDERR_TAIL);
+    let mut buffer = [0u8; 8192];
+    loop {
+        let n = stderr.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok(tail.into_iter().collect());
+        }
+        tail.drain(..(tail.len() + n).saturating_sub(STDERR_TAIL));
+        tail.extend(&buffer[..n]);
+    }
+}
+
+/// Like [`run_process`], but can feed the program's stdin and collect its stdout.
+pub async fn run_process_with<I, S>(
+    program: &OsStr,
+    args: I,
+    streams: ProcessIo,
+    cancel: &CancellationToken,
+    force: &CancellationToken,
+) -> io::Result<ProcessOutput>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     if cancel.is_cancelled() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
+    let piped = |wanted: bool| {
+        if wanted {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        }
+    };
     let mut command = Command::new(program);
     command
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdin(piped(streams.input.is_some()))
+        .stdout(piped(streams.capture_stdout))
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(0);
@@ -40,34 +93,38 @@ where
     let pgid = child
         .id()
         .ok_or_else(|| io::Error::other("process has no PID"))? as i32;
-    let mut stderr = child
+    if let (Some(input), Some(mut stdin)) = (streams.input, child.stdin.take()) {
+        // A program that stops reading early reports that through its own exit
+        // status, so a broken pipe here is not an error of its own.
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+        });
+    }
+    let stderr = child
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("missing stderr"))?;
+    let stdout = child.stdout.take();
     let mut reader = tokio::spawn(async move {
-        let mut tail = VecDeque::with_capacity(65536);
-        let mut buffer = [0u8; 8192];
-        loop {
-            let n = stderr.read(&mut buffer).await?;
-            if n == 0 {
-                break;
+        let collect = async {
+            let mut data = Vec::new();
+            if let Some(mut stdout) = stdout {
+                stdout.read_to_end(&mut data).await?;
             }
-            for byte in &buffer[..n] {
-                if tail.len() == 65536 {
-                    tail.pop_front();
-                }
-                tail.push_back(*byte);
-            }
-        }
-        Ok::<Vec<u8>, io::Error>(tail.into_iter().collect())
+            Ok(data)
+        };
+        tokio::try_join!(collect, read_tail(stderr))
     });
-    // A child can outlive the group leader and keep stderr open, so cancellation
-    // must remain active while the pipe is draining as well as while waiting.
+    // A child can outlive the group leader and keep a pipe open, so cancellation
+    // must remain active while the pipes are draining as well as while waiting.
     let status = tokio::select! {
         result = child.wait() => {
             let status = result?;
             tokio::select! {
-                result = &mut reader => return Ok(ProcessOutput { status, stderr: result.map_err(io::Error::other)??, cancelled: false }),
+                result = &mut reader => {
+                    let (stdout, stderr) = result.map_err(io::Error::other)??;
+                    return Ok(ProcessOutput { status, stdout, stderr, cancelled: false });
+                }
                 _ = cancel.cancelled() => Some(status),
             }
         },
@@ -85,9 +142,10 @@ where
         Some(status) => status,
         None => child.wait().await?,
     };
-    let stderr = reader.await.map_err(io::Error::other)??;
+    let (stdout, stderr) = reader.await.map_err(io::Error::other)??;
     Ok(ProcessOutput {
         status,
+        stdout,
         stderr,
         cancelled: true,
     })
@@ -112,6 +170,24 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stderr.len(), 65536);
         assert!(output.stderr.ends_with(b"END"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn feeds_stdin_and_collects_stdout() -> io::Result<()> {
+        // Larger than a pipe buffer in both directions.
+        let input = Arc::new((0..3_000_000u32).map(|i| i as u8).collect::<Vec<_>>());
+        let token = CancellationToken::new();
+        let streams = || ProcessIo {
+            input: Some(input.clone()),
+            capture_stdout: true,
+        };
+        let output = run_process_with("cat".as_ref(), ["-"], streams(), &token, &token).await?;
+        assert!(output.status.success());
+        assert!(output.stdout == *input);
+        // A program that never reads its input still finishes.
+        let output = run_process_with("false".as_ref(), [""; 0], streams(), &token, &token).await?;
+        assert!(!output.status.success() && output.stdout.is_empty());
         Ok(())
     }
 

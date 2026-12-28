@@ -4,6 +4,7 @@ use crate::{
 };
 use rayon::prelude::*;
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, Read},
     os::unix::ffi::OsStrExt,
@@ -13,6 +14,8 @@ use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 const PLAN_VERSION: u64 = 6;
+/// Files at least this large are hashed in pieces of this size on every core.
+const PARALLEL_HASH: u64 = 8 * 1024 * 1024;
 
 fn versioned_json(path: &Path, manifest: bool) -> io::Result<serde_json::Value> {
     let value: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
@@ -165,14 +168,26 @@ fn hash_input_inner(path: &Path, cancel: Option<&CancellationToken>) -> io::Resu
         hasher.update(link.as_os_str().as_bytes());
     } else if metadata.is_file() {
         let mut file = File::open(path)?;
-        let mut buffer = [0u8; 65536];
-        loop {
-            check_cancel(cancel)?;
-            let n = file.read(&mut buffer)?;
-            if n == 0 {
-                break;
+        if metadata.len() >= PARALLEL_HASH {
+            let mut buffer = Vec::with_capacity(PARALLEL_HASH as usize);
+            loop {
+                check_cancel(cancel)?;
+                buffer.clear();
+                if (&mut file).take(PARALLEL_HASH).read_to_end(&mut buffer)? == 0 {
+                    break;
+                }
+                hasher.update_rayon(&buffer);
             }
-            hasher.update(&buffer[..n]);
+        } else {
+            let mut buffer = [0u8; 65536];
+            loop {
+                check_cancel(cancel)?;
+                let n = file.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..n]);
+            }
         }
     } else {
         return Err(io::Error::new(
@@ -282,6 +297,16 @@ fn plan_inner(
         })
         .collect::<io::Result<_>>()?;
     let mut entries: Vec<Entry> = planned.into_iter().flatten().collect();
+    let loose: HashMap<PathBuf, usize> = if archives.is_empty() {
+        HashMap::new()
+    } else {
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.member.is_none())
+            .map(|(index, entry)| (entry.path.0.clone(), index))
+            .collect()
+    };
     for archive in archives {
         if archive.members.is_empty() {
             continue;
@@ -289,15 +314,12 @@ fn plan_inner(
         let mut members = Vec::new();
         let mut metadata = Vec::new();
         for path in &archive.members {
-            let entry = entries
-                .iter()
-                .find(|e| e.member.is_none() && e.path.0 == *path)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "archive member missing from input",
-                    )
-                })?;
+            let entry = loose.get(path).map(|&i| &entries[i]).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "archive member missing from input",
+                )
+            })?;
             if !matches!(&entry.action, Action::Archive { archive: target } if target.0 == archive.path)
             {
                 return Err(io::Error::new(
@@ -358,7 +380,8 @@ fn plan_inner(
             },
         });
     }
-    if entries.iter().any(|entry| matches!(&entry.action, Action::Archive { archive } if !entries.iter().any(|candidate| candidate.path == *archive && matches!(candidate.action, Action::Assemble { .. })))) {
+    let assembled = assembled_archives(&entries);
+    if entries.iter().any(|entry| matches!(&entry.action, Action::Archive { archive } if !assembled.contains_key(archive))) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "archive classification has no archive plan"));
     }
     for pair in adapter.rewrites(&root, &engine, &settings)? {
@@ -428,6 +451,17 @@ fn plan_inner(
     })
 }
 
+/// How often each archive is assembled; a valid plan assembles each one once.
+fn assembled_archives(entries: &[Entry]) -> HashMap<&StoredPath, usize> {
+    let mut archives = HashMap::new();
+    for entry in entries {
+        if entry.member.is_none() && matches!(entry.action, Action::Assemble { .. }) {
+            *archives.entry(&entry.path).or_insert(0) += 1;
+        }
+    }
+    archives
+}
+
 /// A rewrite entry must be a loose file with a recorded size and hash, and it and its
 /// partner must name each other exactly once.
 fn check_pair(plan: &Plan, entry: &Entry, other: &StoredPath, primary: bool) -> io::Result<()> {
@@ -489,6 +523,7 @@ fn validate_plan_inner(
             "plan input root differs",
         ));
     }
+    let assembled = assembled_archives(&plan.entries);
     for entry in &plan.entries {
         check_cancel(cancel)?;
         if entry.path.0.as_os_str().is_empty()
@@ -550,17 +585,7 @@ fn validate_plan_inner(
                 check_pair(plan, entry, primary, false)?;
             }
             Action::Archive { archive }
-                if entry.member.is_some()
-                    || plan
-                        .entries
-                        .iter()
-                        .filter(|candidate| {
-                            candidate.path == *archive
-                                && candidate.member.is_none()
-                                && matches!(candidate.action, Action::Assemble { .. })
-                        })
-                        .count()
-                        != 1 =>
+                if entry.member.is_some() || assembled.get(archive) != Some(&1) =>
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

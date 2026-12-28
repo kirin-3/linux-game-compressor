@@ -4,25 +4,25 @@ use crate::{
     output::check_output,
     planning::{hash_input, validate_plan_with_cancel},
     registry::{
-        ArchiveInput, ArchiveRegistry, EnvelopeRegistry, PackRegistry, RewriteInput,
-        RewriteRegistry, TransformerRegistry,
+        ArchiveInput, ArchiveRegistry, EnvelopeFormat, EnvelopeRegistry, PackFormat, PackMember,
+        PackRegistry, RewriteInput, RewriteRegistry, Transformer, TransformerRegistry,
     },
     scheduler::{transform_one_with_force, ConversionOutcome},
     tools::check_tools,
-    Action, Plan, StoredPath,
+    Action, ConvertSettings, Entry, Plan, StoredPath,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicI64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
 use tokio::{
-    sync::{broadcast, Semaphore},
+    sync::{broadcast, mpsc},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -221,9 +221,6 @@ pub async fn run_job_with_rewrites(
         }
     }
     // Cache each source directory once; reject malformed plans before creating output.
-    let shared_plan = Arc::new(plan.clone());
-    let shared_packs = packs.clone();
-    let shared_envelopes = envelopes.clone();
     let mut pack_dirs = HashMap::new();
     for entry in &plan.entries {
         if let Action::Assemble { format, .. } = &entry.action {
@@ -249,23 +246,26 @@ pub async fn run_job_with_rewrites(
                     format!("missing pack format: {format}"),
                 )
             })?;
-            let directory = handler.read_directory(&plan.input_root.0.join(&entry.path.0))?;
+            let mut directory = HashMap::new();
+            for item in handler.read_directory(&plan.input_root.0.join(&entry.path.0))? {
+                directory.entry(item.name.clone()).or_insert(item);
+            }
             pack_dirs.insert(entry.path.clone(), (handler, directory));
         }
     }
-    for entry in plan.entries.iter().filter(|entry| entry.member.is_some()) {
+    let mut pack_members: HashMap<&StoredPath, Vec<usize>> = HashMap::new();
+    for (index, entry) in plan.entries.iter().enumerate() {
+        let Some(name) = &entry.member else { continue };
         let (_, directory) = pack_dirs.get(&entry.path).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "member has no rebuild entry")
         })?;
-        if !directory
-            .iter()
-            .any(|item| Some(&item.name) == entry.member.as_ref())
-        {
+        if !directory.contains_key(name) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "member missing from pack",
             ));
         }
+        pack_members.entry(&entry.path).or_default().push(index);
     }
     let tools = check_tools(plan)?;
     std::fs::create_dir_all(metadata.join("tmp"))?;
@@ -276,15 +276,12 @@ pub async fn run_job_with_rewrites(
         .map_err(|_| io::Error::other("journal lock poisoned"))?
         .records()?;
     let completed = journal::resumable_records(plan, &records, &output);
-    let semaphore = Arc::new(Semaphore::new(jobs));
     let total = plan.entries.len();
     let _ = events.send(Event::JobStart { total });
     let mut done = 0usize;
     let mut saved = 0i128;
-    let mut workers = JoinSet::new();
     let plan_hash = crate::journal::fingerprint(plan);
-    // Shared (done, bytes saved) snapshot for start events sent from workers.
-    let progress = Arc::new((AtomicUsize::new(0), AtomicI64::new(0)));
+    let mut queue = Vec::new();
     for (index, entry) in plan.entries.iter().enumerate() {
         if matches!(
             entry.action,
@@ -301,8 +298,6 @@ pub async fn run_job_with_rewrites(
             if record.member.is_none() {
                 saved += i128::from(record.input_size) - i128::from(record.output_size);
             }
-            progress.0.store(done, Ordering::Relaxed);
-            progress.1.store(saved as i64, Ordering::Relaxed);
             let _ = events.send(Event::FileResult {
                 path: journal::display_path(&entry.path, entry.member.as_deref()),
                 outcome: record.outcome.clone(),
@@ -334,136 +329,89 @@ pub async fn run_job_with_rewrites(
         };
         let pack_member = entry.member.as_ref().map(|name| {
             let (handler, directory) = &pack_dirs[&entry.path];
-            (
-                handler.clone(),
-                directory
-                    .iter()
-                    .find(|item| &item.name == name)
-                    .unwrap()
-                    .clone(),
-            )
+            (handler.clone(), directory[name].clone())
         });
-        let entry = entry.clone();
-        let stage_plan = shared_plan.clone();
-        let stage_packs = shared_packs.clone();
-        let stage_envelopes = shared_envelopes.clone();
-        let root = plan.input_root.0.clone();
-        let output = output.clone();
-        let temporary = metadata.join("tmp").join(format!("{index}.stage"));
-        let token = cancel.clone();
-        let force = force.clone();
-        let semaphore = semaphore.clone();
-        let plan_hash = plan_hash.clone();
-        let events = events.clone();
-        let progress = progress.clone();
-        workers.spawn(async move {
-            let _permit = tokio::select! { p=semaphore.acquire_owned()=>p.map_err(io::Error::other)?, _=token.cancelled()=>return Err(io::Error::new(io::ErrorKind::Interrupted,"cancelled")) };
-            if token.is_cancelled() { return Err(io::Error::new(io::ErrorKind::Interrupted,"cancelled")); }
-            let _ = events.send(Event::FileStart {
-                path: journal::display_path(&entry.path, entry.member.as_deref()),
-                done: progress.0.load(Ordering::Relaxed),
-                total,
-                bytes_saved: i128::from(progress.1.load(Ordering::Relaxed)),
-            });
-            let path = entry.path.clone();
-            let action = async {
-                if let Some((pack, member)) = pack_member {
-                    let source = temporary.with_extension("src");
-                    let destination = output.join(".compressor/members").join(index.to_string());
-                    let (outcome, failure, hash, size) = match (&entry.action, transformer) {
-                        (Action::Convert { settings, .. }, Some(t)) => {
-                            let bytes = pack.read_member(&root.join(&path.0), &member)?;
-                            if bytes.len() as u64 != entry.size || blake3::hash(&bytes).to_hex().as_str() != entry.hash {
-                                return Err(io::Error::new(io::ErrorKind::InvalidData, "stale pack member"));
-                            }
-                            let staged = envelope.as_ref().map(|_| crate::planning::stage_bytes(bytes.clone(), &entry.action, &stage_envelopes, temporary.parent().unwrap()));
-                            tokio::fs::write(&source, bytes).await?;
-                            let result = if let (Some((handler, params)), Some(staged)) = (envelope, staged) {
-                                crate::scheduler::transform_enveloped(source.clone(), destination.clone(), temporary.clone(), settings.clone(), t, handler, params, staged, &token, &force).await
-                            } else {
-                                transform_one_with_force(source.clone(), destination.clone(), temporary.clone(), settings.clone(), t, &token, &force).await
-                            };
-                            let _ = tokio::fs::remove_file(&source).await;
-                            match result? {
-                                ConversionOutcome::Converted { note } => {
-                                    let (size, hash) = hash_input(&destination)?;
-                                    (note.map_or_else(|| "converted".to_owned(), |n| format!("converted; {n}")), false, hash, size)
-                                }
-                                ConversionOutcome::KeptOriginal { reason, failed } => {
-                                    let _ = tokio::fs::remove_file(&destination).await;
-                                    (reason, failed, entry.hash.clone(), entry.size)
-                                }
-                            }
-                        }
-                        (Action::Copy { reason } | Action::Skip { reason }, _) => (reason.clone(), false, entry.hash.clone(), entry.size),
-                        _ => return Err(io::Error::other("invalid member action")),
-                    };
-                    Ok(JournalEntry { path, member: entry.member, plan_hash, input_hash: entry.hash, output_hash: Some(hash), input_size: entry.size, output_size: size, outcome, failure })
-                } else {
-                    let destination=output.join(&path.0); ensure_output_parent(&output, &path.0)?;
-                    let (outcome, failure, exists) = match (&entry.action, transformer) {
-                        (Action::Convert { settings, .. }, Some(t)) => match if let Some((handler, params)) = envelope {
-                            crate::scheduler::transform_enveloped(root.join(&path.0), destination.clone(), temporary.clone(), settings.clone(), t, handler, params, crate::planning::stage_entry_source(&root, &stage_plan, &entry, &stage_packs, &stage_envelopes, temporary.parent().unwrap()), &token, &force).await?
-                        } else {
-                            transform_one_with_force(root.join(&path.0), destination.clone(), temporary.clone(), settings.clone(), t, &token, &force).await?
-                        } {
-                            ConversionOutcome::Converted { note } => (note.map_or_else(|| "converted".to_owned(), |n| format!("converted; {n}")), false, true),
-                            ConversionOutcome::KeptOriginal { reason, failed } => (reason, failed, true),
-                        },
-                        (Action::Remove { .. }, _) => {
-                            match tokio::fs::remove_file(&destination).await {
-                                Ok(()) => {},
-                                Err(e) if e.kind() == io::ErrorKind::NotFound => {},
-                                Err(e) => return Err(e),
-                            }
-                            ("removed".to_owned(), false, false)
-                        },
-                        (Action::Copy { reason } | Action::Skip { reason }, _) => match copy::stage_copy_entry_cancellable(&root, &output, &path.0, &temporary, &token)? {
-                            CopyOutcome::Copied => { if token.is_cancelled() { return Err(io::Error::new(io::ErrorKind::Interrupted,"cancelled")); } tokio::fs::rename(&temporary, &destination).await?; (reason.clone(), false, true) },
-                            CopyOutcome::Skipped(reason) => (reason, false, false),
-                        },
-                        _ => return Err(io::Error::other("missing transformer")),
-                    };
-                    let (size, hash) = if exists { let (size, hash)=hash_input(&destination)?; (size,Some(hash)) } else { (0,None) };
-                    Ok(JournalEntry { path, member: None, plan_hash, input_hash:entry.hash, output_hash:hash, input_size:entry.size, output_size:size, outcome, failure })
-                }
-            }.await;
-            if action.is_err() { let _=tokio::fs::remove_file(&temporary).await; }
-            action
+        queue.push(Work {
+            index,
+            transformer,
+            envelope,
+            pack_member,
         });
     }
+    // Longest first, so that the last files to finish are short ones and no
+    // worker is left waiting for a single long encode at the end.
+    queue.sort_by_cached_key(|work| std::cmp::Reverse(expected_cost(&plan.entries[work.index])));
+    let workers = jobs.min(queue.len());
+    let context = Arc::new(WorkContext {
+        plan: Arc::new(plan.clone()),
+        packs: packs.clone(),
+        envelopes: envelopes.clone(),
+        output: output.clone(),
+        plan_hash: plan_hash.clone(),
+        total,
+        cancel: cancel.clone(),
+        force,
+        events: events.clone(),
+        progress: (AtomicUsize::new(done), AtomicI64::new(saved as i64)),
+    });
+    let queue = Arc::new(Mutex::new(queue.into_iter()));
+    let (results, mut finished) = mpsc::unbounded_channel();
+    // Dropping the job drops these sets, which stops whatever is still running.
+    let mut pool = JoinSet::new();
+    for _ in 0..workers {
+        let (context, queue, results) = (context.clone(), queue.clone(), results.clone());
+        pool.spawn(async move {
+            let mut current = JoinSet::new();
+            while !context.cancel.is_cancelled() {
+                let Some(work) = queue.lock().ok().and_then(|mut queue| queue.next()) else {
+                    break;
+                };
+                // A task of its own keeps a panic from ending this worker.
+                current.spawn(process_entry(context.clone(), work));
+                let Some(result) = current.join_next().await else {
+                    break;
+                };
+                if results.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(results);
     let mut first_error = None;
-    while let Some(result) = workers.join_next().await {
-        match result {
-            Ok(Ok(record)) => {
-                journal
-                    .lock()
-                    .map_err(|_| io::Error::other("journal lock poisoned"))?
-                    .append(&record)?;
-                done += 1;
-                if record.member.is_none() {
-                    saved += i128::from(record.input_size) - i128::from(record.output_size);
+    let mut batch = Vec::new();
+    while finished.recv_many(&mut batch, 256).await > 0 {
+        let mut records = Vec::with_capacity(batch.len());
+        for result in batch.drain(..) {
+            match result {
+                Ok(Ok(record)) => records.push(record),
+                Ok(Err(error)) => {
+                    first_error.get_or_insert(error);
                 }
-                progress.0.store(done, Ordering::Relaxed);
-                progress.1.store(saved as i64, Ordering::Relaxed);
-                let _ = events.send(Event::FileResult {
-                    path: journal::display_path(&record.path, record.member.as_deref()),
-                    outcome: record.outcome,
-                    done,
-                    total,
-                    bytes_saved: saved,
-                });
-            }
-            Ok(Err(e)) => {
-                if first_error.is_none() {
-                    first_error = Some(e);
+                Err(error) => {
+                    first_error.get_or_insert(io::Error::other(error));
                 }
             }
-            Err(e) => {
-                if first_error.is_none() {
-                    first_error = Some(io::Error::other(e));
-                }
+        }
+        // Everything that finished while the last batch was synced shares one sync.
+        journal
+            .lock()
+            .map_err(|_| io::Error::other("journal lock poisoned"))?
+            .append_all(&records)?;
+        for record in records {
+            done += 1;
+            if record.member.is_none() {
+                saved += i128::from(record.input_size) - i128::from(record.output_size);
             }
+            context.progress.0.store(done, Ordering::Relaxed);
+            context.progress.1.store(saved as i64, Ordering::Relaxed);
+            let _ = events.send(Event::FileResult {
+                path: journal::display_path(&record.path, record.member.as_deref()),
+                outcome: record.outcome,
+                done,
+                total,
+                bytes_saved: saved,
+            });
         }
     }
     // Rebuild only after all member work has finished successfully.
@@ -473,6 +421,12 @@ pub async fn run_job_with_rewrites(
             .map_err(|_| io::Error::other("journal lock poisoned"))?
             .records()?;
         let latest = journal::make_manifest(plan.clone(), &current, false);
+        let converted: HashSet<(&StoredPath, Option<&str>)> = latest
+            .entries
+            .iter()
+            .filter(|record| record.outcome.starts_with("converted"))
+            .map(|record| (&record.path, record.member.as_deref()))
+            .collect();
         for (index, entry) in plan
             .entries
             .iter()
@@ -482,13 +436,13 @@ pub async fn run_job_with_rewrites(
             if cancel.is_cancelled() {
                 break;
             }
-            let all_members_resumed = plan
-                .entries
-                .iter()
-                .filter(|member| member.path == entry.path && member.member.is_some())
-                .all(|member| {
-                    completed.contains_key(&(member.path.clone(), member.member.clone()))
-                });
+            let members = pack_members
+                .get(&entry.path)
+                .map_or(&[] as &[usize], Vec::as_slice);
+            let all_members_resumed = members.iter().all(|&member| {
+                let member = &plan.entries[member];
+                completed.contains_key(&(member.path.clone(), member.member.clone()))
+            });
             if let Some(record) = completed
                 .get(&(entry.path.clone(), None))
                 .filter(|_| all_members_resumed)
@@ -511,19 +465,11 @@ pub async fn run_job_with_rewrites(
                 bytes_saved: saved,
             });
             let mut replacements = BTreeMap::new();
-            for (member_index, member) in plan
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.path == entry.path && m.member.is_some())
-            {
-                if latest.entries.iter().any(|record| {
-                    record.path == member.path
-                        && record.member == member.member
-                        && record.outcome.starts_with("converted")
-                }) {
+            for &member_index in members {
+                let name = plan.entries[member_index].member.as_deref();
+                if converted.contains(&(&entry.path, name)) {
                     replacements.insert(
-                        member.member.clone().unwrap(),
+                        name.unwrap_or_default().to_owned(),
                         metadata.join("members").join(member_index.to_string()),
                     );
                 }
@@ -585,7 +531,15 @@ pub async fn run_job_with_rewrites(
             });
         }
     }
+    let loose: HashMap<&Path, usize> = plan
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.member.is_none())
+        .map(|(index, entry)| (entry.path.0.as_path(), index))
+        .collect();
     if first_error.is_none() && !cancel.is_cancelled() {
+        let previous = journal::make_manifest(plan.clone(), &records, false);
         for (index, entry) in plan
             .entries
             .iter()
@@ -604,7 +558,11 @@ pub async fn run_job_with_rewrites(
                 .get(format)
                 .expect("preflight checked archive format");
             let parent = entry.path.0.parent().unwrap_or(Path::new(""));
-            let gathered: Vec<_> = members.iter().map(|name| plan.entries.iter().find(|e| e.path.0 == parent.join(name) && matches!(&e.action, Action::Archive { archive } if archive == &entry.path)).expect("validated archive member")).collect();
+            // Validation checked that each member is in the plan and belongs here.
+            let gathered: Vec<_> = members
+                .iter()
+                .map(|name| &plan.entries[loose[parent.join(name).as_path()]])
+                .collect();
             let inputs: Vec<_> = gathered
                 .iter()
                 .zip(members)
@@ -615,19 +573,19 @@ pub async fn run_job_with_rewrites(
                     hash: member.hash.clone(),
                 })
                 .collect();
-            let latest = journal::make_manifest(plan.clone(), &records, false);
             let resumed = completed
                 .get(&(entry.path.clone(), None))
                 .filter(|record| record.outcome == "archived")
                 .filter(|_| {
+                    let archived: HashSet<(&StoredPath, &str)> = previous
+                        .entries
+                        .iter()
+                        .filter(|record| record.member.is_none() && record.outcome == "archived")
+                        .map(|record| (&record.path, record.input_hash.as_str()))
+                        .collect();
                     gathered.iter().all(|member| {
                         !output.join(&member.path.0).exists()
-                            && latest.entries.iter().any(|record| {
-                                record.path == member.path
-                                    && record.member.is_none()
-                                    && record.outcome == "archived"
-                                    && record.input_hash == member.hash
-                            })
+                            && archived.contains(&(&member.path, member.hash.as_str()))
                     })
                 });
             if let Some(record) = resumed {
@@ -675,21 +633,28 @@ pub async fn run_job_with_rewrites(
                         "archive directory does not match plan",
                     ));
                 }
-                for input in &inputs {
-                    let member =
-                        directory
-                            .iter()
-                            .find(|m| m.name == input.name)
-                            .ok_or_else(|| {
-                                io::Error::new(io::ErrorKind::InvalidData, "archive member missing")
-                            })?;
-                    let (size, hash) = handler.hash_member(&temporary, member)?;
-                    if size != input.size || hash != input.hash {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "archive member mismatch",
-                        ));
-                    }
+                let mut directory: HashMap<_, _> = directory
+                    .into_iter()
+                    .map(|member| (member.name.clone(), member))
+                    .collect();
+                let members = inputs
+                    .iter()
+                    .map(|input| directory.remove(&input.name))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "archive member missing")
+                    })?;
+                let hashes = handler.hash_members(&temporary, &members)?;
+                if hashes.len() != inputs.len()
+                    || inputs
+                        .iter()
+                        .zip(&hashes)
+                        .any(|(input, (size, hash))| *size != input.size || *hash != input.hash)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "archive member mismatch",
+                    ));
                 }
                 if std::fs::metadata(&temporary)?.len() >= entry.size {
                     return Err(io::Error::other("archive not smaller"));
@@ -804,8 +769,9 @@ pub async fn run_job_with_rewrites(
                     Err(e) => return Err(e),
                 }
             }
-            for member in gathered {
-                let record = JournalEntry {
+            let archived: Vec<_> = gathered
+                .iter()
+                .map(|member| JournalEntry {
                     path: member.path.clone(),
                     member: None,
                     plan_hash: plan_hash.clone(),
@@ -815,11 +781,13 @@ pub async fn run_job_with_rewrites(
                     output_size: 0,
                     outcome: "archived".into(),
                     failure: false,
-                };
-                journal
-                    .lock()
-                    .map_err(|_| io::Error::other("journal lock poisoned"))?
-                    .append(&record)?;
+                })
+                .collect();
+            journal
+                .lock()
+                .map_err(|_| io::Error::other("journal lock poisoned"))?
+                .append_all(&archived)?;
+            for (member, record) in gathered.iter().zip(archived) {
                 done += 1;
                 saved += i128::from(member.size);
                 let _ = events.send(Event::FileResult {
@@ -879,12 +847,8 @@ pub async fn run_job_with_rewrites(
             let handler = rewrites
                 .get(format)
                 .expect("preflight checked rewrite format");
-            let (partner_index, partner_entry) = plan
-                .entries
-                .iter()
-                .enumerate()
-                .find(|(_, e)| e.member.is_none() && e.path == *partner)
-                .expect("validated rewrite partner");
+            let partner_index = loose[partner.0.as_path()];
+            let partner_entry = &plan.entries[partner_index];
             let pair = [(index, entry), (partner_index, partner_entry)];
             if let (Some(a), Some(b)) = (
                 completed.get(&(entry.path.clone(), None)),
@@ -1060,6 +1024,271 @@ pub async fn run_job_with_rewrites(
     Ok(report)
 }
 
+/// A file or pack member to copy or convert, with everything looked up beforehand.
+struct Work {
+    index: usize,
+    transformer: Option<Arc<dyn Transformer>>,
+    envelope: Option<(Arc<dyn EnvelopeFormat>, serde_json::Value)>,
+    pack_member: Option<(Arc<dyn PackFormat>, PackMember)>,
+}
+
+/// What every worker of a job shares.
+struct WorkContext {
+    plan: Arc<Plan>,
+    packs: PackRegistry,
+    envelopes: EnvelopeRegistry,
+    output: PathBuf,
+    plan_hash: String,
+    total: usize,
+    cancel: CancellationToken,
+    force: CancellationToken,
+    events: broadcast::Sender<Event>,
+    /// Files done and bytes saved so far, for start events.
+    progress: (AtomicUsize, AtomicI64),
+}
+
+/// A rough guess at how many milliseconds of one core an entry takes. Only the
+/// order of the guesses matters.
+pub fn expected_cost(entry: &Entry) -> u64 {
+    // Copies are limited by the disk, at about 1 GB/s.
+    let read = entry.size / 1_000_000;
+    let Action::Convert { settings, .. } = &entry.action else {
+        return read;
+    };
+    read + match settings {
+        ConvertSettings::Image(image) => {
+            5 + entry.size / 8_000 * u64::from(image.effort.max(1)) / 4
+        }
+        ConvertSettings::Audio(audio) => 150 + audio.source.duration_ms / 40,
+        ConvertSettings::Video(video) => {
+            let source = &video.source;
+            let pixels = u64::from(source.width) * u64::from(source.height);
+            300 + (pixels / 1_000).saturating_mul(source.duration_ms) / 200
+        }
+    }
+}
+
+async fn process_entry(context: Arc<WorkContext>, work: Work) -> io::Result<JournalEntry> {
+    let Work {
+        index,
+        transformer,
+        envelope,
+        pack_member,
+    } = work;
+    let WorkContext {
+        plan,
+        packs,
+        envelopes,
+        output,
+        plan_hash,
+        cancel: token,
+        force,
+        ..
+    } = &*context;
+    let entry = plan.entries[index].clone();
+    let root = &plan.input_root.0;
+    let plan_hash = plan_hash.clone();
+    let temporary = output
+        .join(".compressor/tmp")
+        .join(format!("{index}.stage"));
+    let _ = context.events.send(Event::FileStart {
+        path: journal::display_path(&entry.path, entry.member.as_deref()),
+        done: context.progress.0.load(Ordering::Relaxed),
+        total: context.total,
+        bytes_saved: i128::from(context.progress.1.load(Ordering::Relaxed)),
+    });
+    let path = entry.path.clone();
+    let action = async {
+        if let Some((pack, member)) = pack_member {
+            let source = temporary.with_extension("src");
+            let destination = output.join(".compressor/members").join(index.to_string());
+            let (outcome, failure, hash, size) = match (&entry.action, transformer) {
+                (Action::Convert { settings, .. }, Some(t)) => {
+                    let bytes = pack.read_member(&root.join(&path.0), &member)?;
+                    if bytes.len() as u64 != entry.size
+                        || blake3::hash(&bytes).to_hex().as_str() != entry.hash
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "stale pack member",
+                        ));
+                    }
+                    let staged = envelope.as_ref().map(|_| {
+                        crate::planning::stage_bytes(
+                            bytes.clone(),
+                            &entry.action,
+                            envelopes,
+                            temporary.parent().unwrap(),
+                        )
+                    });
+                    tokio::fs::write(&source, bytes).await?;
+                    let result = if let (Some((handler, params)), Some(staged)) = (envelope, staged)
+                    {
+                        crate::scheduler::transform_enveloped(
+                            source.clone(),
+                            destination.clone(),
+                            temporary.clone(),
+                            settings.clone(),
+                            t,
+                            handler,
+                            params,
+                            staged,
+                            token,
+                            force,
+                        )
+                        .await
+                    } else {
+                        transform_one_with_force(
+                            source.clone(),
+                            destination.clone(),
+                            temporary.clone(),
+                            settings.clone(),
+                            t,
+                            token,
+                            force,
+                        )
+                        .await
+                    };
+                    let _ = tokio::fs::remove_file(&source).await;
+                    match result? {
+                        ConversionOutcome::Converted { note } => {
+                            let (size, hash) = hash_input(&destination)?;
+                            (
+                                note.map_or_else(
+                                    || "converted".to_owned(),
+                                    |n| format!("converted; {n}"),
+                                ),
+                                false,
+                                hash,
+                                size,
+                            )
+                        }
+                        ConversionOutcome::KeptOriginal { reason, failed } => {
+                            let _ = tokio::fs::remove_file(&destination).await;
+                            (reason, failed, entry.hash.clone(), entry.size)
+                        }
+                    }
+                }
+                (Action::Copy { reason } | Action::Skip { reason }, _) => {
+                    (reason.clone(), false, entry.hash.clone(), entry.size)
+                }
+                _ => return Err(io::Error::other("invalid member action")),
+            };
+            Ok(JournalEntry {
+                path,
+                member: entry.member,
+                plan_hash,
+                input_hash: entry.hash,
+                output_hash: Some(hash),
+                input_size: entry.size,
+                output_size: size,
+                outcome,
+                failure,
+            })
+        } else {
+            let destination = output.join(&path.0);
+            ensure_output_parent(output, &path.0)?;
+            let (outcome, failure, exists) = match (&entry.action, transformer) {
+                (Action::Convert { settings, .. }, Some(t)) => {
+                    match if let Some((handler, params)) = envelope {
+                        crate::scheduler::transform_enveloped(
+                            root.join(&path.0),
+                            destination.clone(),
+                            temporary.clone(),
+                            settings.clone(),
+                            t,
+                            handler,
+                            params,
+                            crate::planning::stage_entry_source(
+                                root,
+                                plan,
+                                &entry,
+                                packs,
+                                envelopes,
+                                temporary.parent().unwrap(),
+                            ),
+                            token,
+                            force,
+                        )
+                        .await?
+                    } else {
+                        transform_one_with_force(
+                            root.join(&path.0),
+                            destination.clone(),
+                            temporary.clone(),
+                            settings.clone(),
+                            t,
+                            token,
+                            force,
+                        )
+                        .await?
+                    } {
+                        ConversionOutcome::Converted { note } => (
+                            note.map_or_else(
+                                || "converted".to_owned(),
+                                |n| format!("converted; {n}"),
+                            ),
+                            false,
+                            true,
+                        ),
+                        ConversionOutcome::KeptOriginal { reason, failed } => {
+                            (reason, failed, true)
+                        }
+                    }
+                }
+                (Action::Remove { .. }, _) => {
+                    match tokio::fs::remove_file(&destination).await {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                    ("removed".to_owned(), false, false)
+                }
+                (Action::Copy { reason } | Action::Skip { reason }, _) => {
+                    match copy::stage_copy_entry_cancellable(
+                        root, output, &path.0, &temporary, token,
+                    )? {
+                        CopyOutcome::Copied => {
+                            if token.is_cancelled() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "cancelled",
+                                ));
+                            }
+                            tokio::fs::rename(&temporary, &destination).await?;
+                            (reason.clone(), false, true)
+                        }
+                        CopyOutcome::Skipped(reason) => (reason, false, false),
+                    }
+                }
+                _ => return Err(io::Error::other("missing transformer")),
+            };
+            let (size, hash) = if exists {
+                let (size, hash) = hash_input(&destination)?;
+                (size, Some(hash))
+            } else {
+                (0, None)
+            };
+            Ok(JournalEntry {
+                path,
+                member: None,
+                plan_hash,
+                input_hash: entry.hash,
+                output_hash: hash,
+                input_size: entry.size,
+                output_size: size,
+                outcome,
+                failure,
+            })
+        }
+    }
+    .await;
+    if action.is_err() {
+        let _ = tokio::fs::remove_file(&temporary).await;
+    }
+    action
+}
+
 /// Never traverse output symlinks when creating a destination parent.
 fn ensure_output_parent(output: &Path, relative: &Path) -> io::Result<()> {
     let mut current = output.to_owned();
@@ -1113,9 +1342,50 @@ mod tests {
     use super::*;
     use crate::{
         registry::{EngineAdapter, Operation, Transformer},
-        EngineInfo, MediaKind, ToolSpec,
+        EngineInfo, MediaKind, ResolvedSettings, ToolSpec,
     };
     use std::{collections::BTreeMap, os::unix::fs::MetadataExt};
+    #[test]
+    fn long_encodes_cost_more_than_short_ones_and_copies() {
+        let entry = |size, action| Entry {
+            path: StoredPath("file".into()),
+            member: None,
+            size,
+            hash: String::new(),
+            action,
+        };
+        let convert = |settings| Action::Convert {
+            kind: MediaKind::Image,
+            target: "webp".into(),
+            encoder: "fake".into(),
+            envelope: None,
+            settings,
+        };
+        let song = |duration_ms| {
+            convert(ConvertSettings::Audio(crate::AudioEncode {
+                codec: crate::AudioCodec::Opus,
+                bitrate_kbps: Some(96),
+                vorbis_quality: None,
+                source: crate::AudioProps {
+                    channels: 2,
+                    sample_rate: 44100,
+                    duration_ms,
+                },
+            }))
+        };
+        let image = || convert(ConvertSettings::Image(ResolvedSettings::default().image()));
+        let copy = Action::Copy {
+            reason: "test".into(),
+        };
+        let costs = [
+            entry(5_000_000, song(240_000)),
+            entry(3_000_000, image()),
+            entry(300_000, image()),
+            entry(20_000_000, copy),
+        ]
+        .map(|entry| expected_cost(&entry));
+        assert!(costs.is_sorted_by(|a, b| a > b), "{costs:?}");
+    }
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancellation_during_validation_preserves_destinations() -> io::Result<()> {

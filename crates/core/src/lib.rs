@@ -4,6 +4,7 @@ pub mod copy;
 pub mod job;
 pub mod journal;
 pub mod output;
+pub mod pipeline;
 pub mod planning;
 pub mod process;
 pub mod registry;

@@ -1,7 +1,7 @@
 use crate::{planning::hash_input, Manifest, Plan, StoredPath};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -56,10 +56,20 @@ impl Journal {
         })
     }
     pub fn append(&mut self, entry: &JournalEntry) -> io::Result<()> {
-        let mut json = serde_json::to_vec(entry)?;
-        json.push(b'\n');
+        self.append_all(std::slice::from_ref(entry))
+    }
+    /// Append several records with a single sync to disk.
+    pub fn append_all(&mut self, entries: &[JournalEntry]) -> io::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut json = Vec::new();
+        for entry in entries {
+            serde_json::to_writer(&mut json, entry)?;
+            json.push(b'\n');
+        }
         self.file.write_all(&json)?;
-        self.file.sync_all()
+        self.file.sync_data()
     }
     pub fn records(&self) -> io::Result<Vec<JournalEntry>> {
         let content = fs::read(&self.path)?;
@@ -106,28 +116,31 @@ pub fn resumable_records(
     records: &[JournalEntry],
     output: &Path,
 ) -> HashMap<(StoredPath, Option<String>), JournalEntry> {
-    let expected: HashMap<_, _> = plan
+    let index: HashMap<_, _> = plan
         .entries
         .iter()
-        .map(|entry| ((entry.path.clone(), entry.member.clone()), &entry.hash))
+        .enumerate()
+        .map(|(index, entry)| ((entry.path.clone(), entry.member.clone()), index))
         .collect();
+    let expected =
+        |key: &(StoredPath, Option<String>)| index.get(key).map(|&index| &plan.entries[index].hash);
     let mut latest = HashMap::new();
     let plan_hash = fingerprint(plan);
     for record in records {
         if record.plan_hash == plan_hash
-            && expected.contains_key(&(record.path.clone(), record.member.clone()))
+            && index.contains_key(&(record.path.clone(), record.member.clone()))
         {
             latest.insert((record.path.clone(), record.member.clone()), record.clone());
         }
     }
     // Staged members are removed once their pack is rebuilt; the rebuilt
     // pack's recorded hash then vouches for them.
-    let rebuilt_packs: Vec<StoredPath> = latest
+    let rebuilt_packs: HashSet<StoredPath> = latest
         .iter()
         .filter(|((path, member), record)| {
             member.is_none()
                 && record.outcome == "rebuilt"
-                && expected.get(&(path.clone(), None)).copied() == Some(&record.input_hash)
+                && expected(&(path.clone(), None)) == Some(&record.input_hash)
                 && record.output_hash.as_ref().is_some_and(|hash| {
                     hash_input(&output.join(&path.0)).is_ok_and(|(_, actual)| &actual == hash)
                 })
@@ -135,7 +148,7 @@ pub fn resumable_records(
         .map(|((path, _), _)| path.clone())
         .collect();
     latest.retain(|key, record| {
-        if expected.get(key).copied() != Some(&record.input_hash) {
+        if expected(key) != Some(&record.input_hash) {
             return false;
         }
         if key.1.is_some() && !record.outcome.starts_with("converted") {
@@ -149,12 +162,9 @@ pub fn resumable_records(
         }
         match &record.output_hash {
             Some(hash) => hash_input(&if key.1.is_some() {
-                let index = plan
-                    .entries
-                    .iter()
-                    .position(|entry| entry.path == key.0 && entry.member == key.1)
-                    .expect("record belongs to plan");
-                output.join(".compressor/members").join(index.to_string())
+                output
+                    .join(".compressor/members")
+                    .join(index[key].to_string())
             } else {
                 output.join(&key.0 .0)
             })
@@ -283,6 +293,10 @@ mod tests {
             make_manifest(plan.clone(), &records, false).entries.len(),
             2
         );
+        let mut journal = Journal::open(&output.join("journal.jsonl"))?;
+        journal.append_all(&records)?;
+        journal.append_all(&[])?;
+        assert_eq!(journal.records()?, records);
         assert_eq!(resumable_records(&plan, &records, output).len(), 2);
         fs::write(output.join(".compressor/members/0"), b"tampered")?;
         let resumed = resumable_records(&plan, &records, output);
@@ -367,6 +381,17 @@ pub fn finish_cancelled(plan: &Plan, output: &Path, journal: &Journal) -> io::Re
 }
 
 pub fn build_report(manifest: &Manifest) -> Report {
+    let records: HashMap<(&StoredPath, Option<&str>), &JournalEntry> = manifest
+        .entries
+        .iter()
+        .map(|record| ((&record.path, record.member.as_deref()), record))
+        .collect();
+    let planned: HashMap<(&StoredPath, Option<&str>), &crate::Entry> = manifest
+        .plan
+        .entries
+        .iter()
+        .map(|entry| ((&entry.path, entry.member.as_deref()), entry))
+        .collect();
     let completed: Vec<_> = manifest
         .entries
         .iter()
@@ -376,12 +401,7 @@ pub fn build_report(manifest: &Manifest) -> Report {
         .plan
         .entries
         .iter()
-        .filter(|entry| {
-            !manifest
-                .entries
-                .iter()
-                .any(|record| record.path == entry.path && record.member == entry.member)
-        })
+        .filter(|entry| !records.contains_key(&(&entry.path, entry.member.as_deref())))
         .map(|entry| display_path(&entry.path, entry.member.as_deref()))
         .collect();
     let mut savings_by_media = BTreeMap::new();
@@ -403,12 +423,7 @@ pub fn build_report(manifest: &Manifest) -> Report {
         {
             skips.push(display_record);
         }
-        if let Some(entry) = manifest
-            .plan
-            .entries
-            .iter()
-            .find(|entry| entry.path == record.path && entry.member == record.member)
-        {
+        if let Some(entry) = planned.get(&(&record.path, record.member.as_deref())) {
             if let crate::Action::Assemble { members, .. } = &entry.action {
                 archives.push(ArchiveSummary {
                     path: entry.path.clone(),
@@ -423,11 +438,7 @@ pub fn build_report(manifest: &Manifest) -> Report {
                 }
             }
             if let crate::Action::Rewrite { partner, .. } = &entry.action {
-                if let Some(other) = manifest
-                    .entries
-                    .iter()
-                    .find(|r| r.member.is_none() && r.path == *partner)
-                {
+                if let Some(other) = records.get(&(partner, None)) {
                     rewrites.push(RewriteSummary {
                         path: entry.path.clone(),
                         partner: partner.clone(),
@@ -452,10 +463,9 @@ pub fn build_report(manifest: &Manifest) -> Report {
                 }
             }
             let pack_failed = record.member.is_some()
-                && manifest
-                    .entries
-                    .iter()
-                    .any(|pack| pack.path == record.path && pack.member.is_none() && pack.failure);
+                && records
+                    .get(&(&record.path, None))
+                    .is_some_and(|pack| pack.failure);
             if let crate::Action::Convert { kind, .. } = &entry.action {
                 if pack_failed {
                     continue;
