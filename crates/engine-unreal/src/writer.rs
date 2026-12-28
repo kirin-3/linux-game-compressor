@@ -5,18 +5,20 @@ use crate::toc::{
     META_ENTRY_SIZE, METHOD_NAME_LENGTH,
 };
 use compressor_core::registry::{RewriteFormat, RewriteInput};
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use flate2::read::ZlibDecoder;
+use libdeflater::{CompressionLvl, Compressor};
 use rayon::prelude::*;
 use std::{
     fs::File,
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    os::unix::fs::FileExt,
     path::Path,
 };
 use tokio_util::sync::CancellationToken;
 
 pub const METHOD_NAME: &str = "Zlib";
 /// Blocks are read, compressed and written in batches of about this many bytes.
-const BATCH_BYTES: u64 = 64 << 20;
+const BATCH_BYTES: u64 = 32 << 20;
 const ALIGNMENT: u64 = 16;
 /// Shader code library, shader code, and the container header stay raw.
 const RAW_CHUNK_TYPES: [u8; 3] = [6, 8, 9];
@@ -41,21 +43,40 @@ fn parse(bytes: &[u8]) -> io::Result<Toc> {
     Toc::parse(bytes).map_err(|e| invalid(e.to_string()))
 }
 
-/// Compress with Zlib level 9; `None` when the result is not smaller.
-fn deflate(data: &[u8]) -> io::Result<Option<Vec<u8>>> {
-    let mut encoder = ZlibEncoder::new(Vec::with_capacity(data.len() / 2), Compression::new(9));
-    encoder.write_all(data)?;
-    let out = encoder.finish()?;
-    Ok((out.len() < data.len()).then_some(out))
+fn compressor() -> Compressor {
+    Compressor::new(CompressionLvl::new(9).expect("9 is a valid level"))
 }
 
-fn inflate(data: &[u8], expected: usize) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected);
-    ZlibDecoder::new(data).read_to_end(&mut out)?;
-    if out.len() != expected {
-        return Err(invalid("block decodes to the wrong size"));
+/// Compress with Zlib level 9; `None` when the result is not smaller.
+fn deflate(compressor: &mut Compressor, data: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let mut out = vec![0; compressor.zlib_compress_bound(data.len())];
+    let length = compressor
+        .zlib_compress(data, &mut out)
+        .map_err(io::Error::other)?;
+    if length >= data.len() {
+        return Ok(None);
     }
-    Ok(out)
+    out.truncate(length);
+    out.shrink_to_fit();
+    Ok(Some(out))
+}
+
+/// Decode a block that must fill `out` exactly. This is a different Zlib
+/// implementation from the one that compresses, so the check is independent.
+fn inflate(data: &[u8], out: &mut [u8]) -> io::Result<()> {
+    let wrong_size = || invalid("block decodes to the wrong size");
+    let mut decoder = ZlibDecoder::new(data);
+    decoder.read_exact(out).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            wrong_size()
+        } else {
+            error
+        }
+    })?;
+    if decoder.read(&mut [0])? != 0 {
+        return Err(wrong_size());
+    }
+    Ok(())
 }
 
 fn align(position: u64) -> u64 {
@@ -104,18 +125,24 @@ fn batches(toc: &Toc, limit: u64) -> Vec<std::ops::Range<usize>> {
     result
 }
 
-fn read_range(
-    file: &mut File,
-    toc: &Toc,
-    range: &std::ops::Range<usize>,
-) -> io::Result<Vec<Vec<u8>>> {
-    file.seek(SeekFrom::Start(toc.blocks[range.start].offset))?;
-    range
-        .clone()
-        .map(|index| {
-            let mut data = vec![0u8; toc.blocks[index].compressed as usize];
-            file.read_exact(&mut data)?;
-            Ok(data)
+/// The consecutive raw blocks of `range`, which lie next to each other in the file.
+fn read_range(file: &File, toc: &Toc, range: &std::ops::Range<usize>) -> io::Result<Vec<u8>> {
+    let size: u64 = toc.blocks[range.clone()]
+        .iter()
+        .map(|block| u64::from(block.compressed))
+        .sum();
+    let mut data = vec![0; usize::try_from(size).map_err(|_| invalid("batch is too large"))?];
+    file.read_exact_at(&mut data, toc.blocks[range.start].offset)?;
+    Ok(data)
+}
+
+/// Split `data` into the pieces that `sizes` gives.
+fn split(mut data: &mut [u8], sizes: impl Iterator<Item = usize>) -> Vec<&mut [u8]> {
+    sizes
+        .map(|size| {
+            let (piece, rest) = std::mem::take(&mut data).split_at_mut(size);
+            data = rest;
+            piece
         })
         .collect()
 }
@@ -175,37 +202,57 @@ fn rewrite_batched(
 ) -> io::Result<()> {
     let old = std::fs::read(utoc)?;
     let toc = parse(&old)?;
-    let mut input = File::open(ucas)?;
+    let input = File::open(ucas)?;
     require_raw(&toc, input.metadata()?.len())?;
     let raw = raw_blocks(&toc);
     let mut output = BufWriter::with_capacity(1 << 20, File::create(ucas_out)?);
     let mut new_blocks = Vec::with_capacity(toc.blocks.len());
     let mut position = 0u64;
-    for range in batches(&toc, batch_bytes) {
-        check(cancel)?;
-        let data = read_range(&mut input, &toc, &range)?;
-        let packed: Vec<Option<Vec<u8>>> = data
-            .par_iter()
-            .zip(&raw[range.clone()])
-            .map(|(block, keep_raw)| if *keep_raw { Ok(None) } else { deflate(block) })
-            .collect::<io::Result<_>>()?;
-        for ((index, original), packed) in range.zip(data).zip(packed) {
-            let (bytes, method) = match &packed {
-                Some(packed) => (packed.as_slice(), 1u8),
-                None => (original.as_slice(), 0u8),
+    let mut ranges = batches(&toc, batch_bytes).into_iter();
+    compressor_core::pipeline::run(
+        || {
+            let Some(range) = ranges.next() else {
+                return Ok(None);
             };
-            let start = align(position);
-            output.write_all(&vec![0u8; (start - position) as usize])?;
-            output.write_all(bytes)?;
-            new_blocks.push((
-                start,
-                bytes.len() as u32,
-                toc.blocks[index].uncompressed,
-                method,
-            ));
-            position = start + bytes.len() as u64;
-        }
-    }
+            check(cancel)?;
+            let data = read_range(&input, &toc, &range)?;
+            Ok(Some((range, data)))
+        },
+        |(range, mut data)| {
+            let sizes = toc.blocks[range.clone()]
+                .iter()
+                .map(|block| block.compressed as usize);
+            let packed: Vec<Option<Vec<u8>>> = split(&mut data, sizes)
+                .into_par_iter()
+                .zip(&raw[range.clone()])
+                .map_init(compressor, |compressor, (block, keep_raw)| {
+                    if *keep_raw {
+                        Ok(None)
+                    } else {
+                        deflate(compressor, block)
+                    }
+                })
+                .collect::<io::Result<_>>()?;
+            Ok((range, data, packed))
+        },
+        |(range, data, packed)| {
+            let mut rest = data.as_slice();
+            for (block, packed) in toc.blocks[range].iter().zip(packed) {
+                let (original, later) = rest.split_at(block.compressed as usize);
+                rest = later;
+                let (bytes, method) = match &packed {
+                    Some(packed) => (packed.as_slice(), 1u8),
+                    None => (original, 0u8),
+                };
+                let start = align(position);
+                output.write_all(&[0; ALIGNMENT as usize][..(start - position) as usize])?;
+                output.write_all(bytes)?;
+                new_blocks.push((start, bytes.len() as u32, block.uncompressed, method));
+                position = start + bytes.len() as u64;
+            }
+            Ok(())
+        },
+    )?;
     let end = align(position);
     output.write_all(&vec![0u8; (end - position) as usize])?;
     output.flush()?;
@@ -247,45 +294,65 @@ fn restore_toc(bytes: &[u8], toc: &Toc) -> io::Result<(u64, String)> {
 
 /// Decode every block in order and hash the bytes, which are the input `.ucas`.
 fn restore_ucas(ucas: &Path, toc: &Toc, cancel: &CancellationToken) -> io::Result<(u64, String)> {
-    let mut file = File::open(ucas)?;
+    let file = File::open(ucas)?;
     let length = file.metadata()?.len();
     let mut hasher = blake3::Hasher::new();
     let mut total = 0u64;
     let mut start = 0;
-    while start < toc.blocks.len() {
-        check(cancel)?;
-        let mut end = start;
-        let mut bytes = 0u64;
-        while end < toc.blocks.len() && bytes < BATCH_BYTES {
-            bytes += u64::from(toc.blocks[end].compressed);
-            end += 1;
-        }
-        let batch: Vec<(Vec<u8>, usize, u8)> = (start..end)
-            .map(|index| {
-                let block = &toc.blocks[index];
-                if block.offset + u64::from(block.compressed) > length {
-                    return Err(invalid("block lies outside the file"));
-                }
-                file.seek(SeekFrom::Start(block.offset))?;
-                let mut data = vec![0u8; block.compressed as usize];
-                file.read_exact(&mut data)?;
-                Ok((data, block.uncompressed as usize, block.method))
-            })
-            .collect::<io::Result<_>>()?;
-        let decoded: Vec<Vec<u8>> = batch
-            .into_par_iter()
-            .map(|(data, size, method)| match method {
-                0 if data.len() == size => Ok(data),
-                1 => inflate(&data, size),
-                _ => Err(invalid("block has an unknown method or wrong size")),
-            })
-            .collect::<io::Result<_>>()?;
-        for block in decoded {
-            hasher.update(&block);
-            total += block.len() as u64;
-        }
-        start = end;
-    }
+    compressor_core::pipeline::run(
+        || {
+            check(cancel)?;
+            let blocks = &toc.blocks[start..];
+            let mut bytes = 0u64;
+            let count = blocks
+                .iter()
+                .take_while(|block| {
+                    let more = bytes < BATCH_BYTES;
+                    bytes += u64::from(block.uncompressed);
+                    more
+                })
+                .count();
+            if count == 0 {
+                return Ok(None);
+            }
+            start += count;
+            let blocks = &blocks[..count];
+            let data = blocks
+                .iter()
+                .map(|block| {
+                    if block.offset + u64::from(block.compressed) > length {
+                        return Err(invalid("block lies outside the file"));
+                    }
+                    let mut data = vec![0u8; block.compressed as usize];
+                    file.read_exact_at(&mut data, block.offset)?;
+                    Ok(data)
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            Ok(Some((blocks, data)))
+        },
+        |(blocks, data)| {
+            let sizes = blocks.iter().map(|block| block.uncompressed as usize);
+            let mut decoded = vec![0; sizes.clone().sum()];
+            split(&mut decoded, sizes)
+                .into_par_iter()
+                .zip(blocks)
+                .zip(&data)
+                .try_for_each(|((out, block), data)| match block.method {
+                    0 if data.len() == out.len() => {
+                        out.copy_from_slice(data);
+                        Ok(())
+                    }
+                    1 => inflate(data, out),
+                    _ => Err(invalid("block has an unknown method or wrong size")),
+                })?;
+            Ok(decoded)
+        },
+        |decoded| {
+            hasher.update_rayon(&decoded);
+            total += decoded.len() as u64;
+            Ok(())
+        },
+    )?;
     Ok((total, hex(&hasher)))
 }
 
@@ -318,8 +385,9 @@ pub fn estimate_ratio(
     }
     let (packed, original) = sampled
         .par_iter()
-        .map(|data| {
-            deflate(data).map(|p| (p.map_or(data.len(), |p| p.len()) as u64, data.len() as u64))
+        .map_init(compressor, |compressor, data| {
+            deflate(compressor, data)
+                .map(|p| (p.map_or(data.len(), |p| p.len()) as u64, data.len() as u64))
         })
         .try_reduce(|| (0, 0), |a, b| Ok((a.0 + b.0, a.1 + b.1)))?;
     check(cancel)?;
@@ -493,7 +561,9 @@ mod tests {
                 compressed += 1;
                 assert!(!raw[index], "shader and header blocks stay raw");
                 assert!(b.compressed < a.compressed);
-                assert_eq!(inflate(stored, a.uncompressed as usize).unwrap(), original);
+                let mut decoded = vec![0; a.uncompressed as usize];
+                inflate(stored, &mut decoded).unwrap();
+                assert_eq!(decoded, original);
             } else {
                 assert_eq!(stored, original);
             }
@@ -501,6 +571,7 @@ mod tests {
         assert!(compressed > 5);
         // Compressible shader blocks stayed raw even though Zlib would shrink them.
         assert!(deflate(
+            &mut compressor(),
             &files.original.ucas
                 [old.blocks[raw.iter().position(|r| *r).unwrap()].offset as usize..][..4096]
         )
