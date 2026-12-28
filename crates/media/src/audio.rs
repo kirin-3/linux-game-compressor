@@ -5,6 +5,7 @@ use compressor_core::{
     AudioCodec, ConvertSettings, MediaKind, ToolSpec,
 };
 use std::{
+    ffi::OsStr,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
@@ -25,9 +26,14 @@ impl AudioTransformer {
                 "expected audio settings",
             ));
         };
-        let args = [
-            "-v".as_ref(),
-            "error".as_ref(),
+        // An Ogg page has a checksum, so ffprobe notices any damage while it
+        // counts frames and one pass is enough. An MP3 needs ffmpeg's check.
+        let ogg = settings.codec != AudioCodec::Mp3;
+        let mut args: Vec<&OsStr> = vec!["-v".as_ref(), "error".as_ref()];
+        if ogg {
+            args.push("-count_frames".as_ref());
+        }
+        args.extend::<[&OsStr; 7]>([
             "-show_streams".as_ref(),
             "-show_format".as_ref(),
             "-of".as_ref(),
@@ -35,7 +41,7 @@ impl AudioTransformer {
             "-o".as_ref(),
             "pipe:2".as_ref(),
             output.as_os_str(),
-        ];
+        ]);
         let probe = run_process("ffprobe".as_ref(), args, cancel, force).await?;
         if probe.cancelled {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
@@ -75,6 +81,13 @@ impl AudioTransformer {
             .ok_or_else(|| io::Error::other("decode failed"))?;
         if ((duration * 1000.0).round() - settings.source.duration_ms as f64).abs() > 100.0 {
             return Err(io::Error::other("duration changed"));
+        }
+        if ogg {
+            // Decoding errors are printed between the JSON and fail the parsing above.
+            return match stream["nb_read_frames"].as_str().map(str::parse::<u64>) {
+                Some(Ok(frames)) if frames > 0 => Ok(()),
+                _ => Err(io::Error::other("decode failed")),
+            };
         }
         let args = [
             "-nostdin".as_ref(),
