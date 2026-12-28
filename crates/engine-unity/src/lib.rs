@@ -5,8 +5,10 @@ use compressor_core::{
 };
 use rayon::prelude::*;
 use std::{
+    collections::HashSet,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
@@ -433,6 +435,20 @@ fn decode(data: &[u8], size: usize, flags: u16) -> io::Result<Vec<u8>> {
     }
     Ok(decoded)
 }
+/// Decode a block straight into its place in `out`.
+fn decode_into(data: &[u8], out: &mut [u8], flags: u16) -> io::Result<()> {
+    if matches!(flags & 0x3f, 2 | 3) {
+        let size = i32::try_from(out.len()).map_err(|_| invalid("block too large"))?;
+        let written = lz4::block::decompress_to_buffer(data, Some(size), out)
+            .map_err(|_| invalid("invalid LZ4 block"))?;
+        if written != out.len() {
+            return Err(invalid("UnityFS block size mismatch"));
+        }
+    } else {
+        out.copy_from_slice(&decode(data, out.len(), flags)?);
+    }
+    Ok(())
+}
 fn read_directory_inner(path: &Path) -> io::Result<Directory> {
     let read = || -> io::Result<Directory> {
         let mut file = File::open(path)?;
@@ -529,31 +545,46 @@ fn read_directory_inner(path: &Path) -> io::Result<Directory> {
         }
     })
 }
-fn flush_batch(
-    batch: &mut Vec<Vec<u8>>,
-    blocks: &mut Vec<Block>,
-    output: &mut File,
-    level: i32,
-    cancel: &CancellationToken,
-) -> io::Result<()> {
-    if cancel.is_cancelled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+/// Blocks read, compressed and written together, 32 MiB of input.
+const BATCH_BLOCKS: usize = 256;
+/// Decoded bytes checked together.
+const BATCH_BYTES: u64 = 32 << 20;
+
+/// Reads the archive's members as one stream and checks each against the plan.
+struct MemberStream<'a> {
+    members: std::slice::Iter<'a, ArchiveInput>,
+    current: Option<(&'a ArchiveInput, File, blake3::Hasher, u64)>,
+}
+impl MemberStream<'_> {
+    /// Up to `limit` bytes; less only at the end of the last member.
+    fn next_batch(&mut self, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        let mut batch = Vec::with_capacity(limit);
+        while batch.len() < limit {
+            let Some((member, file, hasher, size)) = &mut self.current else {
+                let Some(member) = self.members.next() else {
+                    break;
+                };
+                let file = File::open(&member.path)?;
+                self.current = Some((member, file, blake3::Hasher::new(), 0));
+                continue;
+            };
+            let start = batch.len();
+            let n = file.take((limit - start) as u64).read_to_end(&mut batch)?;
+            if n > 0 {
+                hasher.update_rayon(&batch[start..]);
+                *size += n as u64;
+            } else {
+                if *size != member.size || hasher.finalize().to_hex().as_str() != member.hash {
+                    return Err(invalid(&format!(
+                        "stale archive member: {}",
+                        member.path.display()
+                    )));
+                }
+                self.current = None;
+            }
+        }
+        Ok((!batch.is_empty()).then_some(batch))
     }
-    let encoded: Vec<_> = batch
-        .par_iter()
-        .map(|data| compress(data, level))
-        .collect::<io::Result<_>>()?;
-    for (raw, compressed) in batch.drain(..).zip(encoded) {
-        let use_compressed = compressed.len() < raw.len();
-        let bytes = if use_compressed { &compressed } else { &raw };
-        output.write_all(bytes)?;
-        blocks.push(Block {
-            raw: raw.len() as u32,
-            compressed: bytes.len() as u32,
-            flags: if use_compressed { 3 } else { 0 },
-        });
-    }
-    Ok(())
 }
 impl UnityFs {
     fn write_inner(
@@ -584,8 +615,6 @@ impl UnityFs {
             .ok_or_else(|| invalid("invalid compression level"))? as i32;
         let mut blocks_file = tempfile::tempfile_in(output.parent().unwrap_or(Path::new(".")))?;
         let mut blocks = Vec::new();
-        let mut batch = Vec::new();
-        let mut pending = Vec::with_capacity(block_size);
         let mut offset = 0u64;
         let mut nodes = Vec::new();
         for member in members {
@@ -605,44 +634,39 @@ impl UnityFs {
             offset = offset
                 .checked_add(member.size)
                 .ok_or_else(|| invalid("archive size overflow"))?;
-            let mut file = File::open(&member.path)?;
-            let mut hasher = blake3::Hasher::new();
-            let mut size = 0u64;
-            let mut buf = [0u8; 65536];
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-                size += n as u64;
-                let mut remaining = &buf[..n];
-                while !remaining.is_empty() {
-                    let count = (block_size - pending.len()).min(remaining.len());
-                    pending.extend_from_slice(&remaining[..count]);
-                    remaining = &remaining[count..];
-                    if pending.len() == block_size {
-                        batch.push(std::mem::replace(
-                            &mut pending,
-                            Vec::with_capacity(block_size),
-                        ));
-                        if batch.len() == 256 {
-                            flush_batch(&mut batch, &mut blocks, &mut blocks_file, level, cancel)?;
-                        }
-                    }
-                }
-            }
-            if size != member.size || hasher.finalize().to_hex().as_str() != member.hash {
-                return Err(invalid(&format!(
-                    "stale archive member: {}",
-                    member.path.display()
-                )));
-            }
         }
-        if !pending.is_empty() {
-            batch.push(pending);
-        }
-        flush_batch(&mut batch, &mut blocks, &mut blocks_file, level, cancel)?;
+        let mut stream = MemberStream {
+            members: members.iter(),
+            current: None,
+        };
+        compressor_core::pipeline::run(
+            || {
+                if cancel.is_cancelled() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                stream.next_batch(BATCH_BLOCKS * block_size)
+            },
+            |batch| {
+                let encoded: Vec<_> = batch
+                    .par_chunks(block_size)
+                    .map(|data| compress(data, level))
+                    .collect::<io::Result<_>>()?;
+                Ok((batch, encoded))
+            },
+            |(batch, encoded)| {
+                for (raw, compressed) in batch.chunks(block_size).zip(&encoded) {
+                    let use_compressed = compressed.len() < raw.len();
+                    let bytes = if use_compressed { compressed } else { raw };
+                    blocks_file.write_all(bytes)?;
+                    blocks.push(Block {
+                        raw: raw.len() as u32,
+                        compressed: bytes.len() as u32,
+                        flags: if use_compressed { 3 } else { 0 },
+                    });
+                }
+                Ok(())
+            },
+        )?;
         let mut info = vec![0; 16];
         info.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
         for block in &blocks {
@@ -758,44 +782,126 @@ impl ArchiveFormat for UnityFs {
         Ok(read_directory_inner(archive)?.nodes)
     }
     fn hash_member(&self, archive: &Path, member: &PackMember) -> io::Result<(u64, String)> {
+        Ok(self
+            .hash_members(archive, std::slice::from_ref(member))?
+            .remove(0))
+    }
+    fn hash_members(
+        &self,
+        archive: &Path,
+        members: &[PackMember],
+    ) -> io::Result<Vec<(u64, String)>> {
         let directory = read_directory_inner(archive)?;
-        if !directory.nodes.iter().any(|node| {
-            node.name == member.name && node.offset == member.offset && node.size == member.size
-        }) {
+        let nodes: HashSet<_> = directory
+            .nodes
+            .iter()
+            .map(|node| (node.name.as_str(), node.offset, node.size))
+            .collect();
+        if members
+            .iter()
+            .any(|member| !nodes.contains(&(member.name.as_str(), member.offset, member.size)))
+        {
             return Err(invalid("archive member missing"));
         }
-        let mut file = File::open(archive)?;
-        let mut position = 0u64;
-        // Compressed offset of the next block; seek only when a block is read.
-        let mut source = directory.data_start;
-        let mut hasher = blake3::Hasher::new();
-        let mut count = 0u64;
-        for block in directory.blocks {
-            let end = position + u64::from(block.raw);
-            if end > member.offset && position < member.offset + member.size {
-                if file.stream_position()? != source {
-                    file.seek(SeekFrom::Start(source))?;
+        // Follow the stream once; members are usually stored one after another.
+        let mut order: Vec<usize> = (0..members.len()).collect();
+        order.sort_by_key(|&i| members[i].offset);
+        let mut hashers = vec![(blake3::Hasher::new(), 0u64); members.len()];
+        let mut batches = Vec::new();
+        let (mut raw_start, mut source) = (0u64, directory.data_start);
+        let mut wanted = order
+            .iter()
+            .map(|&i| (members[i].offset, members[i].offset + members[i].size))
+            .filter(|(start, end)| start < end)
+            .peekable();
+        let mut reach = 0;
+        for block in &directory.blocks {
+            let end = raw_start + u64::from(block.raw);
+            while let Some((_, to)) = wanted.next_if(|(from, _)| *from < end) {
+                reach = reach.max(to);
+            }
+            if reach > raw_start {
+                let place = (raw_start, source, block);
+                match batches.last_mut() {
+                    Some((size, batch)) if *size + u64::from(block.raw) <= BATCH_BYTES => {
+                        *size += u64::from(block.raw);
+                        Vec::push(batch, place);
+                    }
+                    _ => batches.push((u64::from(block.raw), vec![place])),
                 }
-                let mut compressed = vec![0; block.compressed as usize];
-                file.read_exact(&mut compressed)?;
-                let data = decode(&compressed, block.raw as usize, block.flags)?;
-                let start = member.offset.saturating_sub(position) as usize;
-                let finish = (member.offset + member.size)
-                    .min(end)
-                    .saturating_sub(position) as usize;
-                hasher.update(&data[start..finish]);
-                count += (finish - start) as u64;
             }
             source += u64::from(block.compressed);
-            position = end;
-            if position >= member.offset + member.size {
-                break;
-            }
+            raw_start = end;
         }
-        if count != member.size {
-            return Err(invalid("truncated archive member"));
-        }
-        Ok((count, hasher.finalize().to_hex().to_string()))
+        let file = File::open(archive)?;
+        let mut batches = batches.into_iter();
+        compressor_core::pipeline::run(
+            || {
+                let Some((size, batch)) = batches.next() else {
+                    return Ok(None);
+                };
+                let data = batch
+                    .iter()
+                    .map(|(_, source, block)| {
+                        let mut data = vec![0; block.compressed as usize];
+                        file.read_exact_at(&mut data, *source)?;
+                        Ok(data)
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+                Ok(Some((size, batch, data)))
+            },
+            |(size, batch, data)| {
+                let mut decoded =
+                    vec![0; usize::try_from(size).map_err(|_| invalid("block too large"))?];
+                let mut rest = decoded.as_mut_slice();
+                let mut parts = Vec::with_capacity(batch.len());
+                for ((_, _, block), data) in batch.iter().zip(&data) {
+                    let (part, later) = rest.split_at_mut(block.raw as usize);
+                    rest = later;
+                    parts.push((data, part, block.flags));
+                }
+                parts
+                    .into_par_iter()
+                    .try_for_each(|(data, part, flags)| decode_into(data, part, flags))?;
+                Ok((batch, decoded))
+            },
+            |(batch, decoded)| {
+                // Blocks between two wanted members may be missing, so hash the
+                // decoded data in runs of blocks that follow each other.
+                let mut at = 0;
+                for run in batch.chunk_by(|a, b| a.0 + u64::from(a.2.raw) == b.0) {
+                    let start = run[0].0;
+                    let size: u64 = run.iter().map(|(_, _, block)| u64::from(block.raw)).sum();
+                    let data = &decoded[at..at + size as usize];
+                    at += size as usize;
+                    for &i in &order {
+                        let member = &members[i];
+                        if member.offset >= start + size {
+                            break;
+                        }
+                        let from = member.offset.saturating_sub(start) as usize;
+                        let to = (member.offset + member.size)
+                            .saturating_sub(start)
+                            .min(size) as usize;
+                        if from < to {
+                            hashers[i].0.update_rayon(&data[from..to]);
+                            hashers[i].1 += (to - from) as u64;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        members
+            .iter()
+            .zip(hashers)
+            .map(|(member, (hasher, count))| {
+                if count != member.size {
+                    return Err(invalid("truncated archive member"));
+                }
+                Ok((count, hasher.finalize().to_hex().to_string()))
+            })
+            .collect()
     }
 }
 
@@ -1041,6 +1147,46 @@ mod tests {
         thread.join().unwrap();
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert!(!output.exists());
+        Ok(())
+    }
+    #[test]
+    fn members_spanning_several_batches_round_trip() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut inputs = Vec::new();
+        // The last one starts and ends inside a block and past the first batch.
+        for (name, size) in [
+            ("a", 20 << 20),
+            ("b", 0),
+            ("c", (14 << 20) + 77),
+            ("d", 999),
+        ] {
+            let data: Vec<u8> = (0..size as u32).map(|i| (i / 300) as u8).collect();
+            let path = dir.path().join(name);
+            std::fs::write(&path, &data)?;
+            inputs.push(ArchiveInput {
+                name: name.into(),
+                path,
+                size,
+                hash: blake3::hash(&data).to_hex().to_string(),
+            });
+        }
+        let out = dir.path().join("data.unity3d");
+        let params = archive_params("2022.3.1f1", false).unwrap();
+        let cancel = CancellationToken::new();
+        UnityFs.write(&inputs, &out, &params, &cancel)?;
+        let mut directory = UnityFs.read_directory(&out)?;
+        let expected: Vec<_> = inputs.iter().map(|i| (i.size, i.hash.clone())).collect();
+        assert_eq!(UnityFs.hash_members(&out, &directory)?, expected);
+        for (member, expected) in directory.iter().zip(&expected) {
+            assert_eq!(&UnityFs.hash_member(&out, member)?, expected);
+        }
+        // Any order, and with members left out between them.
+        directory.remove(2);
+        directory.reverse();
+        assert_eq!(
+            UnityFs.hash_members(&out, &directory)?,
+            [3, 1, 0].map(|i| expected[i].clone())
+        );
         Ok(())
     }
     #[test]
