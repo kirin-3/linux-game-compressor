@@ -91,6 +91,27 @@ pub trait EngineAdapter: Send + Sync {
     }
 }
 
+/// Why converting a file failed, so reports can name the step.
+#[derive(Debug)]
+pub enum ConvertError {
+    Encoder(io::Error),
+    NoOutput(io::Error),
+    Validation(io::Error),
+}
+impl std::fmt::Display for ConvertError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Encoder(e) => write!(f, "encoder failed: {e}"),
+            Self::NoOutput(e) => write!(f, "encoder produced no output: {e}"),
+            Self::Validation(e) => write!(f, "validation failed: {e}"),
+        }
+    }
+}
+impl std::error::Error for ConvertError {}
+
+pub type Conversion<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<String>, ConvertError>> + Send + 'a>>;
+
 /// A media-specific encoder and independent validator.
 pub trait Transformer: Send + Sync {
     fn kind(&self) -> MediaKind;
@@ -132,6 +153,30 @@ pub trait Transformer: Send + Sync {
     ) -> Operation<'a, ()> {
         self.validate(source, output, settings, cancel)
     }
+    /// Encode a file and validate the result. Override this only to share work
+    /// between the two steps; the result must be checked just as strictly.
+    fn convert<'a>(
+        &'a self,
+        source: &'a Path,
+        output: &'a Path,
+        settings: &'a ConvertSettings,
+        cancel: &'a CancellationToken,
+        force: &'a CancellationToken,
+    ) -> Conversion<'a> {
+        Box::pin(async move {
+            let note = self
+                .transform_with_force(source, output, settings, cancel, force)
+                .await
+                .map_err(ConvertError::Encoder)?;
+            tokio::fs::metadata(output)
+                .await
+                .map_err(ConvertError::NoOutput)?;
+            self.validate_with_force(source, output, settings, cancel, force)
+                .await
+                .map_err(ConvertError::Validation)?;
+            Ok(note)
+        })
+    }
 }
 
 /// An opaque directory entry identifying a member in a pack.
@@ -169,6 +214,17 @@ pub trait ArchiveFormat: Send + Sync {
     ) -> io::Result<()>;
     fn read_directory(&self, archive: &Path) -> io::Result<Vec<PackMember>>;
     fn hash_member(&self, archive: &Path, member: &PackMember) -> io::Result<(u64, String)>;
+    /// Hash several members, which a format can do faster than one at a time.
+    fn hash_members(
+        &self,
+        archive: &Path,
+        members: &[PackMember],
+    ) -> io::Result<Vec<(u64, String)>> {
+        members
+            .iter()
+            .map(|member| self.hash_member(archive, member))
+            .collect()
+    }
 }
 
 #[derive(Default)]

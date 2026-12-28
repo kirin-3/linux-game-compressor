@@ -59,26 +59,17 @@ pub(crate) async fn transform_enveloped(
     };
     let result: io::Result<ConversionOutcome> = async {
         let note = match transformer
-            .transform_with_force(&plain, &temporary, &settings, cancel, force)
+            .convert(&plain, &temporary, &settings, cancel, force)
             .await
         {
             Ok(note) => note,
             Err(e) => {
                 return Ok(ConversionOutcome::KeptOriginal {
-                    reason: format!("encoder failed: {e}"),
+                    reason: e.to_string(),
                     failed: true,
                 })
             }
         };
-        if let Err(e) = transformer
-            .validate_with_force(&plain, &temporary, &settings, cancel, force)
-            .await
-        {
-            return Ok(ConversionOutcome::KeptOriginal {
-                reason: format!("validation failed: {e}"),
-                failed: true,
-            });
-        }
         let encoded = match tokio::fs::read(&temporary).await {
             Ok(data) => data,
             Err(e) => {
@@ -158,37 +149,25 @@ pub(crate) async fn transform_one_with_force(
     if cancel.is_cancelled() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
-    let encoded = transformer
-        .transform_with_force(&source, &temporary, &settings, cancel, force)
-        .await;
-    let outcome = if let Err(ref err) = encoded {
-        ConversionOutcome::KeptOriginal {
-            reason: format!("encoder failed: {err}"),
-            failed: true,
-        }
-    } else if let Err(err) = tokio::fs::metadata(&temporary).await {
-        ConversionOutcome::KeptOriginal {
-            reason: format!("encoder produced no output: {err}"),
-            failed: true,
-        }
-    } else if let Err(err) = transformer
-        .validate_with_force(&source, &temporary, &settings, cancel, force)
+    let outcome = match transformer
+        .convert(&source, &temporary, &settings, cancel, force)
         .await
     {
-        ConversionOutcome::KeptOriginal {
-            reason: format!("validation failed: {err}"),
+        Err(error) => ConversionOutcome::KeptOriginal {
+            reason: error.to_string(),
             failed: true,
-        }
-    } else if tokio::fs::metadata(&temporary).await?.len()
-        >= tokio::fs::metadata(&source).await?.len()
-    {
-        ConversionOutcome::KeptOriginal {
-            reason: "kept original: not smaller".into(),
-            failed: false,
-        }
-    } else {
-        ConversionOutcome::Converted {
-            note: encoded.expect("encoding succeeded"),
+        },
+        Ok(note) => {
+            if tokio::fs::metadata(&temporary).await?.len()
+                >= tokio::fs::metadata(&source).await?.len()
+            {
+                ConversionOutcome::KeptOriginal {
+                    reason: "kept original: not smaller".into(),
+                    failed: false,
+                }
+            } else {
+                ConversionOutcome::Converted { note }
+            }
         }
     };
     if cancel.is_cancelled() {
