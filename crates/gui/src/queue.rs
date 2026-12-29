@@ -421,6 +421,18 @@ mod tests {
             )
             .unwrap();
         }
+        // The longest file is started first, so while the small ones finish, this
+        // noisy image keeps the job running until the cancellation arrives.
+        let mut noise = 1u32;
+        image::RgbImage::from_fn(2500, 2500, |_, _| {
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            let [r, g, b, _] = noise.to_le_bytes();
+            image::Rgb([r, g, b])
+        })
+        .save(first.game.join("game/noise.png"))
+        .unwrap();
         let plan = compressor_app::new_plan(&first.game, Some("balanced"), &[], false).unwrap();
         first.plan = Some(plan.clone());
         let later = game(root.path(), "later", false);
