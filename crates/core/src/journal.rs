@@ -175,147 +175,6 @@ pub fn resumable_records(
     latest
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Action, EngineInfo, Entry, ResolvedSettings};
-    #[test]
-    fn resumes_synced_records_and_redoes_tampered_output() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let output = temp.path().join("out");
-        fs::create_dir(&output)?;
-        let path = StoredPath("x.png".into());
-        fs::write(output.join(&path.0), b"done")?;
-        let (_, hash) = hash_input(&output.join(&path.0))?;
-        let mut record = JournalEntry {
-            path: path.clone(),
-            member: None,
-            plan_hash: String::new(),
-            input_hash: "input".into(),
-            output_hash: Some(hash),
-            input_size: 9,
-            output_size: 4,
-            outcome: "converted".into(),
-            failure: false,
-        };
-        let plan = Plan {
-            plan_version: 6,
-            input_root: StoredPath(temp.path().to_owned()),
-            engine: EngineInfo {
-                name: "fake".into(),
-                version: None,
-                excluded_paths: vec![],
-                notes: vec![],
-                version_check_overridden: false,
-            },
-            settings: ResolvedSettings::default(),
-            tools: vec![],
-            entries: vec![Entry {
-                path: path.clone(),
-                member: None,
-                size: 9,
-                hash: "input".into(),
-                action: Action::Copy {
-                    reason: "test".into(),
-                },
-            }],
-        };
-        record.plan_hash = fingerprint(&plan);
-        let mut changed_settings = plan.clone();
-        changed_settings
-            .settings
-            .values
-            .get_mut("audio.vorbis_quality")
-            .unwrap()
-            .value = serde_json::json!(4);
-        assert_ne!(fingerprint(&plan), fingerprint(&changed_settings));
-        let mut journal = Journal::open(&output.join(".compressor/journal.jsonl"))?;
-        journal.append(&record)?;
-        let records = journal.records()?;
-        assert_eq!(
-            make_manifest(plan.clone(), &records, false).entries.len(),
-            1
-        );
-        assert!(resumable_records(&plan, &records, &output).contains_key(&(path.clone(), None)));
-        fs::write(output.join(&path.0), b"modified")?;
-        assert!(!resumable_records(&plan, &records, &output).contains_key(&(path.clone(), None)));
-        Ok(())
-    }
-    #[test]
-    fn resume_distinguishes_members_of_one_pack() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let output = temp.path();
-        fs::create_dir_all(output.join(".compressor/members"))?;
-        let path = StoredPath("game.pck".into());
-        let entries: Vec<_> = ["a", "b"]
-            .iter()
-            .map(|name| Entry {
-                path: path.clone(),
-                member: Some((*name).into()),
-                size: 5,
-                hash: format!("input-{name}"),
-                action: Action::Copy {
-                    reason: "test".into(),
-                },
-            })
-            .collect();
-        let plan = Plan {
-            plan_version: 6,
-            input_root: StoredPath(output.to_owned()),
-            engine: EngineInfo {
-                name: "fake".into(),
-                version: None,
-                excluded_paths: vec![],
-                notes: vec![],
-                version_check_overridden: false,
-            },
-            settings: ResolvedSettings::default(),
-            tools: vec![],
-            entries,
-        };
-        let mut records = Vec::new();
-        for (index, entry) in plan.entries.iter().enumerate() {
-            let staged = output.join(".compressor/members").join(index.to_string());
-            fs::write(&staged, format!("result-{index}"))?;
-            records.push(JournalEntry {
-                path: path.clone(),
-                member: entry.member.clone(),
-                plan_hash: fingerprint(&plan),
-                input_hash: entry.hash.clone(),
-                output_hash: Some(hash_input(&staged)?.1),
-                input_size: 5,
-                output_size: 8,
-                outcome: "converted".into(),
-                failure: false,
-            });
-        }
-        assert_eq!(
-            make_manifest(plan.clone(), &records, false).entries.len(),
-            2
-        );
-        let mut journal = Journal::open(&output.join("journal.jsonl"))?;
-        journal.append_all(&records)?;
-        journal.append_all(&[])?;
-        assert_eq!(journal.records()?, records);
-        assert_eq!(resumable_records(&plan, &records, output).len(), 2);
-        fs::write(output.join(".compressor/members/0"), b"tampered")?;
-        let resumed = resumable_records(&plan, &records, output);
-        assert_eq!(resumed.len(), 1);
-        assert!(resumed.contains_key(&(path, Some("b".into()))));
-        Ok(())
-    }
-    #[test]
-    fn truncates_torn_last_record() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("journal");
-        fs::write(&path, b"{broken")?;
-        let journal = Journal::open(&path)?;
-        assert!(journal.records()?.is_empty());
-        assert_eq!(fs::metadata(path)?.len(), 0);
-        Ok(())
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Removal {
     pub path: StoredPath,
@@ -513,4 +372,145 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()>
     file.write_all(b"\n")?;
     file.sync_all()?;
     fs::rename(temp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, EngineInfo, Entry, ResolvedSettings};
+    #[test]
+    fn resumes_synced_records_and_redoes_tampered_output() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let output = temp.path().join("out");
+        fs::create_dir(&output)?;
+        let path = StoredPath("x.png".into());
+        fs::write(output.join(&path.0), b"done")?;
+        let (_, hash) = hash_input(&output.join(&path.0))?;
+        let mut record = JournalEntry {
+            path: path.clone(),
+            member: None,
+            plan_hash: String::new(),
+            input_hash: "input".into(),
+            output_hash: Some(hash),
+            input_size: 9,
+            output_size: 4,
+            outcome: "converted".into(),
+            failure: false,
+        };
+        let plan = Plan {
+            plan_version: 6,
+            input_root: StoredPath(temp.path().to_owned()),
+            engine: EngineInfo {
+                name: "fake".into(),
+                version: None,
+                excluded_paths: vec![],
+                notes: vec![],
+                version_check_overridden: false,
+            },
+            settings: ResolvedSettings::default(),
+            tools: vec![],
+            entries: vec![Entry {
+                path: path.clone(),
+                member: None,
+                size: 9,
+                hash: "input".into(),
+                action: Action::Copy {
+                    reason: "test".into(),
+                },
+            }],
+        };
+        record.plan_hash = fingerprint(&plan);
+        let mut changed_settings = plan.clone();
+        changed_settings
+            .settings
+            .values
+            .get_mut("audio.vorbis_quality")
+            .unwrap()
+            .value = serde_json::json!(4);
+        assert_ne!(fingerprint(&plan), fingerprint(&changed_settings));
+        let mut journal = Journal::open(&output.join(".compressor/journal.jsonl"))?;
+        journal.append(&record)?;
+        let records = journal.records()?;
+        assert_eq!(
+            make_manifest(plan.clone(), &records, false).entries.len(),
+            1
+        );
+        assert!(resumable_records(&plan, &records, &output).contains_key(&(path.clone(), None)));
+        fs::write(output.join(&path.0), b"modified")?;
+        assert!(!resumable_records(&plan, &records, &output).contains_key(&(path.clone(), None)));
+        Ok(())
+    }
+    #[test]
+    fn resume_distinguishes_members_of_one_pack() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let output = temp.path();
+        fs::create_dir_all(output.join(".compressor/members"))?;
+        let path = StoredPath("game.pck".into());
+        let entries: Vec<_> = ["a", "b"]
+            .iter()
+            .map(|name| Entry {
+                path: path.clone(),
+                member: Some((*name).into()),
+                size: 5,
+                hash: format!("input-{name}"),
+                action: Action::Copy {
+                    reason: "test".into(),
+                },
+            })
+            .collect();
+        let plan = Plan {
+            plan_version: 6,
+            input_root: StoredPath(output.to_owned()),
+            engine: EngineInfo {
+                name: "fake".into(),
+                version: None,
+                excluded_paths: vec![],
+                notes: vec![],
+                version_check_overridden: false,
+            },
+            settings: ResolvedSettings::default(),
+            tools: vec![],
+            entries,
+        };
+        let mut records = Vec::new();
+        for (index, entry) in plan.entries.iter().enumerate() {
+            let staged = output.join(".compressor/members").join(index.to_string());
+            fs::write(&staged, format!("result-{index}"))?;
+            records.push(JournalEntry {
+                path: path.clone(),
+                member: entry.member.clone(),
+                plan_hash: fingerprint(&plan),
+                input_hash: entry.hash.clone(),
+                output_hash: Some(hash_input(&staged)?.1),
+                input_size: 5,
+                output_size: 8,
+                outcome: "converted".into(),
+                failure: false,
+            });
+        }
+        assert_eq!(
+            make_manifest(plan.clone(), &records, false).entries.len(),
+            2
+        );
+        let mut journal = Journal::open(&output.join("journal.jsonl"))?;
+        journal.append_all(&records)?;
+        journal.append_all(&[])?;
+        assert_eq!(journal.records()?, records);
+        assert_eq!(resumable_records(&plan, &records, output).len(), 2);
+        fs::write(output.join(".compressor/members/0"), b"tampered")?;
+        let resumed = resumable_records(&plan, &records, output);
+        assert_eq!(resumed.len(), 1);
+        assert!(resumed.contains_key(&(path, Some("b".into()))));
+        Ok(())
+    }
+    #[test]
+    fn truncates_torn_last_record() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("journal");
+        fs::write(&path, b"{broken")?;
+        let journal = Journal::open(&path)?;
+        assert!(journal.records()?.is_empty());
+        assert_eq!(fs::metadata(path)?.len(), 0);
+        Ok(())
+    }
 }
